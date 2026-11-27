@@ -155,7 +155,7 @@ test('a #T reference in a prompt carries the item', async ($, on) => {
   await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
   await $.tool.call({
     tool: 'mcp__todo__add',
-    items: [{ section: 'external', title: 'CI on PR 74028', who: 'Jenkins', refs: ['https://github.com/ceph/ceph/pull/74028'] }],
+    items: [{ section: 'waiting', title: 'CI on PR 74028', who: 'Jenkins', refs: ['https://github.com/ceph/ceph/pull/74028'] }],
   })
   await $.prompt.submit({ text: 'what about #t1?', wait: false, origin: { kind: 'composer' } })
   const told = w.prompts.at(-1)?.context.join('\n') ?? ''
@@ -166,7 +166,7 @@ test('a #T reference in a prompt carries the item', async ($, on) => {
 test('a change written by another process reaches Claude', async ($, on) => {
   const w = world(on)
   await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'external', title: 'nightly test run', who: 'CI lab' }] })
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'waiting', title: 'nightly test run', who: 'CI lab' }] })
   const db = w.db()
   db.items[0].status = 'done'
   db.rev += 1
@@ -186,4 +186,106 @@ test('the update result names items it finished and the list title it set', asyn
     await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T1', status: 'done', check: [{ n: 1, state: 'pass', evidence: 'ok' }] }] }),
   )
   expect(done).toContain('T1 [claude/task done] Small step')
+})
+
+const COMPOSE = {
+  model: 'm',
+  promptModel: 'm',
+  surfaces: ['terminal'],
+  tools: [],
+  outputStyle: null,
+  traits: [],
+} as const
+
+type Composer = { prompt: { compose: (a: typeof COMPOSE) => Promise<{ sections: readonly { id: string; text: string }[] }> } }
+
+async function protocol($: Composer) {
+  const r = await $.prompt.compose(COMPOSE)
+  return r.sections.find(x => x.id === 'todo:protocol')?.text ?? ''
+}
+
+test('waiting, external blockers and custom sections each have their place', async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [
+      { section: 'waiting', title: 'make check on PR 1', who: 'Jenkins' },
+      { section: 'external', title: 'VPN down', who: 'IT helpdesk' },
+    ],
+  })
+  const [wait, vpn] = w.db().items
+  expect([wait.kind, wait.status]).toEqual(['wait', 'waiting'])
+  expect([vpn.kind, vpn.status]).toEqual(['blocker', 'blocked'])
+
+  const refused = text(await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'followups', title: 'tell Bob' }] }))
+  expect(refused).toContain('no section "followups"')
+
+  const made = text(await $.tool.call({ tool: 'mcp__todo__update', sections: [{ id: 'followups', title: 'Follow-ups' }] }))
+  expect(made).toContain('followups ("Follow-ups")')
+  expect(text(await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'followups', title: 'tell Bob' }] }))).toContain('Added: T3')
+  expect(text(await $.tool.call({ tool: 'mcp__todo__update', sections: [{ id: 'followups', remove: true }] }))).toContain('still holds T3')
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /Waiting for/ }))?.text).toContain('Waiting for')
+    expect((await ui.find({ type: 'Text', text: /Follow-ups/ }))?.text).toContain('Follow-ups')
+    expect((await ui.find({ type: 'Text', text: /T2 VPN down/ }))?.props.color).toBe('error')
+    expect((await ui.find({ type: 'Text', text: /T1 make check/ }))?.props.color).toBe('suggestion')
+    await ui.unmount()
+  }
+})
+
+test('guidance written in one chat reaches every chat, with its shared sections', async ($, on) => {
+  const w = world(on)
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  expect(await protocol($)).not.toContain('guidance for the to-do list')
+
+  const saved = text(await $.tool.call({ tool: 'mcp__todo__guidance', add: ['Name the person on anything that waits on a human.'] }))
+  expect(saved).toContain('G1: Name the person')
+  expect(await protocol($)).toContain('G1: Name the person on anything that waits on a human.')
+
+  // Another chat adds a rule and a shared section to the same file.
+  const g = JSON.parse(w.files.get('/data/shared/guidance.json')!.text)
+  g.rules.push({ id: 'G2', text: 'Keep review drafts in reviews.', added: '', from: 'other chat' })
+  g.sections.push({ id: 'reviews', title: 'Review drafts' })
+  g.nextId = 3
+  w.files.set('/data/shared/guidance.json', { text: JSON.stringify(g), mtimeMs: 5000 })
+  await w.clock.advance(3500)
+
+  const now = await protocol($)
+  expect(now).toContain('G2: Keep review drafts in reviews.')
+  expect(now).toContain('reviews ("Review drafts")')
+  expect(text(await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'reviews', title: 'PR 9 draft' }] }))).toContain('Added: T1')
+  expect(text(await $.tool.call({ tool: 'mcp__todo__update', sections: [{ id: 'reviews', title: 'Mine' }] }))).toContain('shared by all chats')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Review drafts/ }))?.text).toContain('Review drafts')
+  expect((await ui.find({ type: 'Text', text: /Your guidance \(all chats\)/ }))?.text).toContain('Your guidance')
+  await ui.unmount()
+
+  const reworded = text(await $.tool.call({ tool: 'mcp__todo__guidance', replace: [{ id: 'G2', text: 'Review drafts go in reviews.' }] }))
+  expect(reworded).toContain('G2: Review drafts go in reviews.')
+
+  expect(text(await $.tool.call({ tool: 'mcp__todo__guidance', remove: ['G1'] }))).not.toContain('G1:')
+})
+
+test('a file written before sections existed still loads', async ($, on) => {
+  const w = world(on)
+  w.files.set(FILE, {
+    text: JSON.stringify({
+      version: 1, session: 'S1', title: 'old', goal: '', cwd: '/w', nextId: 3, rev: 4, updated: '',
+      items: [
+        { id: 'T1', section: 'claude', kind: 'task', title: 'old task', status: 'doing', created: '', updated: '' },
+        { id: 'T2', section: 'external', kind: 'blocker', title: 'old CI wait', status: 'waiting', created: '', updated: '' },
+      ],
+    }),
+    mtimeMs: 7,
+  })
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  const listed = text(await $.tool.call({ tool: 'mcp__todo__list' }))
+  expect(listed).toContain('T1 [claude/task doing] old task')
+  expect(listed).toContain('T2 [external/blocker waiting] old CI wait')
+  expect(text(await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T2', section: 'waiting' }] }))).toContain('T2 [waiting/wait waiting]')
 })

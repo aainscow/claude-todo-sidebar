@@ -1,8 +1,19 @@
-/** claude: Claude's own work; user: what the person must do; external: blockers outside both. */
-export type Section = 'claude' | 'user' | 'external'
+/**
+ * claude: Claude's own work; user: what the person must do; waiting: what
+ * Claude waits for that arrives by itself (CI, a test run, a review); external:
+ * a blocker a human has to chase up (a system down, permissions). Any other
+ * value is a custom section the chat defined in `Db.sections`.
+ */
+export type Section = string
 
-/** approval: needs the person's OK; action: only the person can do it; blocker: external. */
-export type Kind = 'task' | 'approval' | 'action' | 'blocker'
+/** A section a chat added for itself. */
+export type SectionDef = { id: string; title: string; description?: string }
+
+/**
+ * approval: needs the person's OK; action: only the person can do it; wait:
+ * something on its way; blocker: needs chasing; note: an entry in a custom section.
+ */
+export type Kind = 'task' | 'approval' | 'action' | 'wait' | 'blocker' | 'note'
 
 export type Status = 'todo' | 'doing' | 'waiting' | 'blocked' | 'done' | 'dropped'
 
@@ -57,7 +68,22 @@ export type Db = {
   nextId: number
   rev: number
   updated: string
+  /** Custom sections, drawn after the standard ones in this order. */
+  sections: SectionDef[]
   items: Item[]
+}
+
+/** One rule of the person's guidance for using the list. */
+export type Rule = { id: string; text: string; added: string; from: string }
+
+/** Shared by every chat: the person's rules for the list and the sections all chats have. */
+export type Guidance = {
+  version: 1
+  rev: number
+  updated: string
+  nextId: number
+  rules: Rule[]
+  sections: SectionDef[]
 }
 
 export type Board = {
@@ -86,6 +112,7 @@ export type OtherChat = {
   updated: string
   mine: { id: string; title: string; kind: Kind }[]
   blocked: number
+  chase: number
   doing: string
 }
 
@@ -95,6 +122,7 @@ declare module 'claude-code' {
       board: Shaped<Board>
       view: Shaped<View>
       others: Shaped<OtherChat[]>
+      guidance: Shaped<Guidance>
     }
   }
 }

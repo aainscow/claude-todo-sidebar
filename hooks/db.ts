@@ -7,17 +7,27 @@ import type {
   Kind,
   Ref,
   Section,
+  SectionDef,
   Status,
 } from '../types'
 
-export const SECTIONS: readonly Section[] = ['claude', 'user', 'external']
-export const KINDS: readonly Kind[] = ['task', 'approval', 'action', 'blocker']
+export const BUILTIN: readonly Section[] = ['claude', 'user', 'waiting', 'external']
+export const BUILTIN_TITLE: Record<string, string> = {
+  claude: 'Claude',
+  user: 'You',
+  waiting: 'Waiting for',
+  external: 'External blockers',
+}
+export const KINDS: readonly Kind[] = ['task', 'approval', 'action', 'wait', 'blocker', 'note']
 export const STATUSES: readonly Status[] = ['todo', 'doing', 'waiting', 'blocked', 'done', 'dropped']
 export const CHECKS: readonly CheckState[] = ['todo', 'pass', 'fail']
 const LOG_KEEP = 40
+const SLUG = /^[a-z][a-z0-9-]{0,31}$/
 
-const DEFAULT_KIND: Record<Section, Kind> = { claude: 'task', user: 'approval', external: 'blocker' }
-const DEFAULT_STATUS: Record<Section, Status> = { claude: 'todo', user: 'todo', external: 'waiting' }
+const DEFAULT_KIND: Record<string, Kind> = { claude: 'task', user: 'approval', waiting: 'wait', external: 'blocker' }
+const DEFAULT_STATUS: Record<string, Status> = { claude: 'todo', user: 'todo', waiting: 'waiting', external: 'blocked' }
+const kindFor = (section: Section): Kind => DEFAULT_KIND[section] ?? 'note'
+const statusFor = (section: Section): Status => DEFAULT_STATUS[section] ?? 'todo'
 
 type Input = Record<string, unknown>
 
@@ -29,9 +39,34 @@ const strs = (v: unknown): string[] | undefined =>
 const ids = (v: unknown): string[] | undefined =>
   strs(v)?.map(id => id.trim().replace(/^#/, '').toUpperCase())
 
+/** The custom sections a chat draws: those every chat shares first, then its own. */
+export function customSections(db: Db, shared: readonly SectionDef[] = []): SectionDef[] {
+  const out = [...shared]
+  for (const s of db.sections) if (!out.some(o => o.id === s.id)) out.push(s)
+  return out
+}
+
+export function sectionIds(db: Db, shared: readonly SectionDef[] = []): string[] {
+  return [...BUILTIN, ...customSections(db, shared).map(s => s.id)]
+}
+
+function sectionOf(db: Db, v: unknown, shared: readonly SectionDef[]): Section | undefined {
+  const id = str(v)?.trim().toLowerCase()
+  return id && sectionIds(db, shared).includes(id) ? id : undefined
+}
+
+const known = (db: Db, shared: readonly SectionDef[]) => sectionIds(db, shared).join(', ')
+
+/** Checks a section id a person or a chat gives; undefined when it is fine. */
+export function badSectionId(id: string): string | undefined {
+  if (!SLUG.test(id)) return `section id ${JSON.stringify(id)}: lowercase letters, digits and -, starting with a letter`
+  if (BUILTIN.includes(id)) return `section ${id} is a standard section and cannot be changed`
+  return undefined
+}
+
 export function emptyDb(session: string, cwd: string, now: string): Db {
   const base = cwd.replace(/\/+$/, '').split('/').pop() || cwd
-  return { version: 1, session, title: base, goal: '', cwd, nextId: 1, rev: 0, updated: now, items: [] }
+  return { version: 1, session, title: base, goal: '', cwd, nextId: 1, rev: 0, updated: now, sections: [], items: [] }
 }
 
 /** Accepts a parsed file of any age; anything unusable becomes empty. */
@@ -39,6 +74,11 @@ export function normalize(raw: unknown, session: string, cwd: string, now: strin
   const db = emptyDb(session, cwd, now)
   if (!raw || typeof raw !== 'object') return db
   const r = raw as Input
+  const sections: SectionDef[] = Array.isArray(r.sections)
+    ? (r.sections as SectionDef[]).filter(
+        s => s && typeof s.id === 'string' && SLUG.test(s.id) && !BUILTIN.includes(s.id) && typeof s.title === 'string',
+      )
+    : []
   const items = Array.isArray(r.items)
     ? (r.items as Item[]).filter(i => i && typeof i.id === 'string' && typeof i.title === 'string')
     : []
@@ -51,12 +91,16 @@ export function normalize(raw: unknown, session: string, cwd: string, now: strin
     nextId: Math.max(Number(r.nextId) || 1, top + 1),
     rev: Number(r.rev) || 0,
     updated: str(r.updated) ?? now,
-    items: items.map(i => ({
-      ...i,
-      section: oneOf(SECTIONS, i.section) ?? 'claude',
-      kind: oneOf(KINDS, i.kind) ?? DEFAULT_KIND[oneOf(SECTIONS, i.section) ?? 'claude'],
-      status: oneOf(STATUSES, i.status) ?? 'todo',
-    })),
+    sections,
+    items: items.map(i => {
+      const section = typeof i.section === 'string' && (BUILTIN.includes(i.section) || SLUG.test(i.section)) ? i.section : 'claude'
+      return {
+        ...i,
+        section,
+        kind: oneOf(KINDS, i.kind) ?? kindFor(section),
+        status: oneOf(STATUSES, i.status) ?? 'todo',
+      }
+    }),
   }
 }
 
@@ -197,7 +241,9 @@ export function counts(db: Db) {
     claude: open.filter(i => i.section === 'claude').length,
     user: open.filter(i => i.section === 'user' && !(i.kind === 'approval' && i.decision === 'discuss')).length,
     discussing: open.filter(i => i.section === 'user' && i.decision === 'discuss').length,
+    waiting: open.filter(i => i.section === 'waiting').length,
     external: open.filter(i => i.section === 'external').length,
+    custom: open.filter(i => !BUILTIN.includes(i.section)).length,
     blocked: open.filter(i => isBlocked(i, db.items)).length,
     done: db.items.length - open.length,
   }
@@ -205,18 +251,30 @@ export function counts(db: Db) {
 
 export function overview(
   db: Db,
-  opts: { section?: Section; includeDone?: boolean; path?: string },
+  opts: { section?: Section; includeDone?: boolean; path?: string; shared?: readonly SectionDef[] },
 ): string {
+  const shared = opts.shared ?? []
   const n = counts(db)
   const head = [
     `To-do "${db.title}"${db.goal ? ` — goal: ${db.goal}` : ''}`,
-    `${n.claude} claude (${n.doing} doing), ${n.user} waiting on the person, ${n.external} external, ${n.blocked} blocked, ${n.done} done/dropped` +
-      (opts.path ? ` — file ${opts.path}` : ''),
+    `${n.claude} claude (${n.doing} doing), ${n.user} waiting on the person, ${n.waiting} waiting for, ` +
+      `${n.external} external blockers to chase, ${n.custom} in custom sections, ${n.blocked} blocked, ` +
+      `${n.done} done/dropped` + (opts.path ? ` — file ${opts.path}` : ''),
   ]
+  const customs = customSections(db, shared)
+  if (customs.length) {
+    head.push(
+      'custom sections: ' +
+        customs
+          .map(s => `${s.id} ("${s.title}"${s.description ? `: ${s.description}` : ''}${shared.some(x => x.id === s.id) ? ', shared by all chats' : ''})`)
+          .join('; '),
+    )
+  }
   const shown = sorted(db.items).filter(
     i => (opts.includeDone || isOpen(i)) && (!opts.section || i.section === opts.section),
   )
-  const body = SECTIONS.filter(s => !opts.section || s === opts.section).flatMap(s => {
+  const order = [...sectionIds(db, shared), ...new Set(shown.map(i => i.section))].filter((s, k, all) => all.indexOf(s) === k)
+  const body = order.filter(s => !opts.section || s === opts.section).flatMap(s => {
     const mine = shown.filter(i => i.section === s)
     return mine.length ? [`${s}:`, ...mine.map(i => '  ' + line(i, db.items))] : []
   })
@@ -237,23 +295,26 @@ function criteriaOf(v: unknown): Criterion[] | undefined {
 
 export type Outcome = { db: Db; touched: string[]; warnings: string[]; errors: string[] }
 
-export function addItems(src: Db, inputs: readonly Input[], now: string): Outcome {
+export function addItems(src: Db, inputs: readonly Input[], now: string, shared: readonly SectionDef[] = []): Outcome {
   const db = clone(src)
   const out: Outcome = { db, touched: [], warnings: [], errors: [] }
   const pending: { item: Item; blocks: string[] }[] = []
   for (const input of inputs) {
-    const section = oneOf(SECTIONS, input.section)
+    const section = sectionOf(db, input.section, shared)
     const title = str(input.title)?.trim()
     if (!section || !title) {
-      out.errors.push(`item ${JSON.stringify(input.title ?? '?')}: needs section (claude, user, external) and title`)
+      out.errors.push(
+        `item ${JSON.stringify(input.title ?? '?')}: needs title and a section (${known(db, shared)})` +
+          (input.section && !section ? `; no section "${String(input.section)}" (add it first with update sections)` : ''),
+      )
       continue
     }
     const item: Item = {
       id: `T${db.nextId++}`,
       section,
-      kind: oneOf(KINDS, input.kind) ?? DEFAULT_KIND[section],
+      kind: oneOf(KINDS, input.kind) ?? kindFor(section),
       title,
-      status: oneOf(STATUSES, input.status) ?? DEFAULT_STATUS[section],
+      status: oneOf(STATUSES, input.status) ?? statusFor(section),
       created: now,
       updated: now,
     }
@@ -302,7 +363,7 @@ function lint(i: Item, items: readonly Item[]): string[] {
   if (i.section === 'user' && i.kind === 'approval' && !i.body) {
     w.push(`${i.id} is an approval with no body: put the exact text or action being approved in body`)
   }
-  if (i.section === 'external' && !i.who) w.push(`${i.id} names nobody: set who (person or system)`)
+  if (i.section === 'external' && !i.who) w.push(`${i.id}: set who (the person who can chase it up, or the system that is down)`)
   if (i.section === 'claude' && i.status === 'doing') {
     const by = openBlockers(i, items)
     if (by.length) w.push(`${i.id} is doing but waits on open ${by.map(b => b.id).join(', ')}`)
@@ -313,20 +374,69 @@ function lint(i: Item, items: readonly Item[]): string[] {
 }
 
 function finish(src: Db, out: Outcome, now: string): Outcome {
-  if (out.touched.length || out.db.title !== src.title || out.db.goal !== src.goal) {
+  const same =
+    out.db.title === src.title && out.db.goal === src.goal &&
+    JSON.stringify(out.db.sections) === JSON.stringify(src.sections)
+  if (out.touched.length || !same) {
     out.db.rev = src.rev + 1
     out.db.updated = now
   }
   return out
 }
 
-export function updateItems(src: Db, inputs: readonly Input[], top: Input, now: string): Outcome {
+/** Adds, renames and removes custom sections; a section still holding items stays. */
+function applySections(db: Db, inputs: readonly Input[], out: Outcome, shared: readonly SectionDef[]) {
+  for (const s of inputs) {
+    const id = str(s.id)?.trim().toLowerCase() ?? ''
+    const bad = badSectionId(id)
+    if (bad) {
+      out.errors.push(bad)
+      continue
+    }
+    if (shared.some(x => x.id === id)) {
+      out.errors.push(`section ${id} is shared by all chats: change it with mcp__todo__guidance`)
+      continue
+    }
+    const at = db.sections.findIndex(x => x.id === id)
+    if (s.remove === true) {
+      const held = db.items.filter(i => i.section === id)
+      if (at < 0) out.errors.push(`no custom section ${id}`)
+      else if (held.length) out.errors.push(`section ${id} still holds ${held.map(i => i.id).join(', ')}: move or remove them first`)
+      else db.sections.splice(at, 1)
+      continue
+    }
+    const title = str(s.title)?.trim()
+    const description = str(s.description)
+    if (at < 0) {
+      if (!title) {
+        out.errors.push(`new section ${id} needs a title`)
+        continue
+      }
+      db.sections.push({ id, title, ...(description ? { description } : {}) })
+    } else {
+      const cur = db.sections[at]!
+      const keep = description === undefined ? cur.description : description || undefined
+      db.sections[at] = { id, title: title || cur.title, ...(keep ? { description: keep } : {}) }
+    }
+  }
+}
+
+export function updateItems(
+  src: Db,
+  inputs: readonly Input[],
+  top: Input,
+  now: string,
+  shared: readonly SectionDef[] = [],
+): Outcome {
   const db = clone(src)
   const out: Outcome = { db, touched: [], warnings: [], errors: [] }
   const title = str(top.title)
   const goal = str(top.goal)
   if (title !== undefined) db.title = title
   if (goal !== undefined) db.goal = goal
+  if (Array.isArray(top.sections)) {
+    applySections(db, (top.sections as unknown[]).filter((x): x is Input => !!x && typeof x === 'object'), out, shared)
+  }
   for (const input of inputs) {
     const id = ids([input.id])?.[0]
     const i = id ? find(db.items, id) : undefined
@@ -359,8 +469,16 @@ export function updateItems(src: Db, inputs: readonly Input[], top: Input, now: 
         notes.push('revised; asks for the OK again')
       }
     }
-    const section = oneOf(SECTIONS, input.section)
-    if (section) i.section = section
+    if (input.section !== undefined) {
+      const section = sectionOf(db, input.section, shared)
+      if (!section) {
+        out.errors.push(`${id}: no section "${String(input.section)}" (${known(db, shared)})`)
+      } else if (section !== i.section) {
+        notes.push(`moved from ${i.section} to ${section}`)
+        i.section = section
+        if (input.kind === undefined) i.kind = kindFor(section)
+      }
+    }
     const kind = oneOf(KINDS, input.kind)
     if (kind) i.kind = kind
     if (input.parent !== undefined) {
@@ -455,12 +573,12 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
     note = `wants to discuss: ${text}`
   } else if (act === 'done') {
     i.status = 'done'
-    note = 'marked it done'
+    note = i.section === 'waiting' ? 'says it has arrived' : 'marked it done'
   } else if (act === 'resolve') {
     i.status = 'done'
     note = 'says this blocker is resolved'
   } else {
-    i.status = i.section === 'external' ? 'waiting' : 'todo'
+    i.status = statusFor(i.section)
     delete i.decision
     note = 'reopened it'
   }

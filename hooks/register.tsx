@@ -1,9 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register, RenderChildren } from 'claude-code'
 
-import type { Board, Db, Item, OtherChat, Section, View } from '../types'
+import type { Board, Db, Guidance, Item, OtherChat, Section, View } from '../types'
 import {
+  BUILTIN,
   addItems,
+  customSections,
   ago,
   blocks,
   counts,
@@ -24,6 +26,7 @@ import {
   userAct,
 } from './db'
 import type { UserAct } from './db'
+import { applyGuidance, emptyGuidance, guidanceText, normalizeGuidance } from './guidance'
 
 const PANE = 'todo'
 const TITLE = 'To-do'
@@ -32,28 +35,31 @@ const REF = /#(T\d+)\b/gi
 const board = atom(
   { plugin: 'todo', key: 'board' } as const,
   { path: '', session: '', db: null, mtimeMs: 0, error: '' } as Board,
-  { shape: 'board-1' },
+  { shape: 'board-2' },
 )
 const view = atom(
   { plugin: 'todo', key: 'view' } as const,
-  { selected: null, discussing: null, folded: ['done', 'others'], compact: false, hidden: false, unplaced: false } as View,
+  { selected: null, discussing: null, folded: ['done', 'others', 'guidance'], compact: false, hidden: false, unplaced: false } as View,
   { shape: 'view-1' },
 )
-const others = atom({ plugin: 'todo', key: 'others' } as const, [] as OtherChat[], { shape: 'others-1' })
+const others = atom({ plugin: 'todo', key: 'others' } as const, [] as OtherChat[], { shape: 'others-2' })
+const guidance = atom({ plugin: 'todo', key: 'guidance' } as const, emptyGuidance() as Guidance, { shape: 'guidance-1' })
 
 export const PROTOCOL = `# To-do pane (plugin "todo")
 The person sees a to-do sidebar beside this chat. It is kept in a per-chat file, not in this transcript, and you maintain it with mcp__todo__list, mcp__todo__get, mcp__todo__add and mcp__todo__update (use these, not any built-in todo tool). It is your plan, your status report to the person and your honesty check, so update it in the same turn as the work:
-- Sections: "claude" for your own work; "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), with the exact text or action in body and why; kind "action" for things only they can do; "external" for blockers outside you both (CI, reviewers, other teams, long jobs), with who naming the person or system.
+- Sections: "claude" for your own work. "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), with the exact text or action in body and why; kind "action" for things only they can do. "waiting" for what you are waiting for that should arrive by itself (a CI or test run, a build, a review in progress, a background job), with who or what it is. "external" only for a blocker a human has to chase up (a VPN or system down, missing permissions or access, a run or reviewer that has stalled), with who naming the person or system; move a wait there once it stalls.
+- Custom sections: when a group of items fits none of these (follow-ups, ideas, things to tell someone), add a section with mcp__todo__update top-level sections [{id, title, description}] and put items in it by its id. Don't make a section for a single item.
 - Give every claude task concrete, checkable success criteria and refs to the designs, plans, PRs, trackers and files it rests on. Check each criterion with evidence as you verify it. A task is only done when every criterion passes; otherwise say what is left, or drop it with a reason.
 - Keep exactly one task "doing" while you work, with progress saying what you are on now; log notable steps with note.
-- When a task waits on an approval, an action or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red. Do not ask for approval only in chat: add the approval, then wait for it.
-- The person answers in the pane (OK, Discuss with a comment, Done, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals; for Discuss, answer their comment and revise body if needed (which asks again).
+- When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red. Do not ask for approval only in chat: add the approval, then wait for it.
+- The person answers in the pane (OK, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals; for Discuss, answer their comment and revise body if needed (which asks again).
 - Before ending a turn, make the list match reality: nothing stale in doing, blockers current. After a compaction or when unsure, call mcp__todo__list rather than trusting memory. The person refers to items as #T<n>.
+- The person's general preferences for how this list is used are kept in shared guidance that all of their chats read (below, when there is any), so every chat's list looks the same. When they tell you how they like the list used in general, not only in this chat, record it with mcp__todo__guidance (one short rule each; reword an existing rule rather than adding a near-duplicate) instead of saving it to memory, and tell them the rule's id. Sections every chat should have go there too.
 - Early in a chat with real work, set the list's title and goal (mcp__todo__update, top-level title/goal). Trivial one-step requests need no items. A subagent leaves the list alone unless its task says otherwise.`
 
 const ITEM_SCHEMA = {
-  section: { type: 'string', enum: ['claude', 'user', 'external'] },
-  kind: { type: 'string', enum: ['task', 'approval', 'action', 'blocker'] },
+  section: { type: 'string', description: 'claude, user, waiting, external, or the id of a custom section (see list)' },
+  kind: { type: 'string', enum: ['task', 'approval', 'action', 'wait', 'blocker', 'note'] },
   title: { type: 'string', description: 'One line' },
   status: { type: 'string', enum: ['todo', 'doing', 'waiting', 'blocked', 'done', 'dropped'] },
   detail: { type: 'string' },
@@ -85,7 +91,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        section: { type: 'string', enum: ['claude', 'user', 'external'] },
+        section: { type: 'string', description: 'claude, user, waiting, external, or the id of a custom section (see list)' },
         includeDone: { type: 'boolean' },
       },
     },
@@ -107,7 +113,9 @@ const TOOLS = [
       'Add items to the to-do sidebar; returns their ids. section claude: your own work, with criteria ' +
       '(success criteria, each a checkable statement) and refs. section user: kind approval (the person ' +
       'presses OK on body, the exact text or action, or discusses it) or kind action (something only they ' +
-      'can do). section external: blockers outside you both, with who. blocks lists existing ids that now ' +
+      'can do). section waiting: something on its way by itself (CI, a test run, a review), with who. section ' +
+      'external: a blocker a human has to chase up (a system down, permissions), with who. A custom section ' +
+      'takes its id (create it first with update sections). blocks lists existing ids that now ' +
       'wait on the new item (adds it to their blockedBy). The person is notified of new user items.',
     inputSchema: {
       type: 'object',
@@ -137,12 +145,27 @@ const TOOLS = [
       'evidence}]. A claude task cannot be marked done while any criterion is not pass, unless force: true ' +
       'with a note saying why. blockedBy (replaces), addBlockedBy, removeBlockedBy; refs (replaces), addRefs. ' +
       'Changing an approval body asks for the OK again. remove: true deletes an item made by mistake ' +
-      '(otherwise prefer dropped). Top-level title and goal name the list and the chat\'s goal.',
+      '(otherwise prefer dropped); section moves an item. Top-level title and goal name the list and the ' +
+      'chat\'s goal; top-level sections [{id, title, description, remove}] adds, renames or removes custom ' +
+      'sections (lowercase id; a section holding items cannot be removed).',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string' },
         goal: { type: 'string' },
+        sections: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              description: { type: 'string' },
+              remove: { type: 'boolean' },
+            },
+            required: ['id'],
+          },
+        },
         updates: {
           type: 'array',
           items: {
@@ -177,6 +200,39 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'guidance',
+    description:
+      "The person's guidance for using the to-do list, shared by all of their chats on this machine (every " +
+      "chat reads it with its instructions). Call with no arguments to read it. add: new rules, each one short " +
+      'sentence; replace [{id, text}] rewords a rule; remove takes rule ids (G<n>). sections [{id, title, ' +
+      'description, remove}] defines custom sections every chat shows. Record general preferences about the ' +
+      'list here, not in memory; keep chat-specific things out.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        add: { type: 'array', items: { type: 'string' } },
+        replace: {
+          type: 'array',
+          items: { type: 'object', properties: { id: { type: 'string' }, text: { type: 'string' } }, required: ['id', 'text'] },
+        },
+        remove: { type: 'array', items: { type: 'string' } },
+        sections: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              description: { type: 'string' },
+              remove: { type: 'boolean' },
+            },
+            required: ['id'],
+          },
+        },
+      },
+    },
+  },
 ] as const
 
 type Input = Record<string, unknown>
@@ -186,6 +242,7 @@ const objs = (v: unknown): Input[] =>
 let cfg = { autoSubmit: true, notify: true, staleMs: 30 * 60_000, dataDir: '~/.claude/todo' }
 let chain: Promise<unknown> = Promise.resolve()
 let wakeArmed = false
+let guideMtime = -1
 const scanned = new Map<string, { mtimeMs: number; chat: OtherChat | null }>()
 
 async function iso($: EngineInterface): Promise<string> {
@@ -242,6 +299,47 @@ async function save($: EngineInterface, db: Db) {
   const st = await $.fs.stat(path).catch(() => undefined)
   await update($, board, x => ({ ...x, db, mtimeMs: st?.mtimeMs ?? x.mtimeMs, error: '' }))
   status($, db)
+}
+
+async function guidePath($: EngineInterface): Promise<string> {
+  return `${await dataDir($)}/shared/guidance.json`
+}
+
+// The shared guidance, read again whenever another chat or the CLI changes it.
+async function loadGuide($: EngineInterface): Promise<Guidance> {
+  const path = await guidePath($)
+  const st = await $.fs.stat(path).catch(() => undefined)
+  const mtime = st?.mtimeMs ?? 0
+  if (mtime === guideMtime) return read($, guidance)
+  guideMtime = mtime
+  let g = emptyGuidance()
+  if (st) {
+    try {
+      g = normalizeGuidance(JSON.parse(await $.fs.read(path)))
+    } catch {
+      return read($, guidance)
+    }
+  }
+  await update($, guidance, () => g)
+  return g
+}
+
+async function commitGuide($: EngineInterface, input: Input, from: string) {
+  return serial(async () => {
+    const cur = await loadGuide($)
+    const r = applyGuidance(cur, input, await iso($), from)
+    if (r.changed) {
+      const path = await guidePath($)
+      await $.fs.write(path, JSON.stringify(r.g, null, 1) + '\n')
+      guideMtime = (await $.fs.stat(path).catch(() => undefined))?.mtimeMs ?? -1
+      await update($, guidance, () => r.g)
+    }
+    return r
+  })
+}
+
+async function shared($: EngineInterface) {
+  return (await loadGuide($)).sections
 }
 
 // One change at a time, always on the file's latest contents.
@@ -326,6 +424,7 @@ async function scanOthers($: EngineInterface) {
           updated: db.updated,
           mine: open.filter(i => i.section === 'user').map(i => ({ id: i.id, title: i.title, kind: i.kind })),
           blocked: open.filter(i => isBlocked(i, db.items)).length,
+          chase: open.filter(i => i.section === 'external').length,
           doing: open.find(i => i.section === 'claude' && i.status === 'doing')?.title ?? '',
         }
       } catch {
@@ -334,7 +433,7 @@ async function scanOthers($: EngineInterface) {
       hit = { mtimeMs: f.mtimeMs, chat }
       scanned.set(f.name, hit)
     }
-    if (hit.chat && (hit.chat.mine.length || hit.chat.blocked)) list.push(hit.chat)
+    if (hit.chat && (hit.chat.mine.length || hit.chat.blocked || hit.chat.chase)) list.push(hit.chat)
   }
   await update($, others, () => list)
 }
@@ -368,7 +467,11 @@ export const register: Register = (on, options: PluginOptions) => {
       }))
     }
     const db = await load($)
-    $.clock.every(3000, () => void load($).catch(() => undefined))
+    await loadGuide($).catch(() => undefined)
+    $.clock.every(3000, () => {
+      void load($).catch(() => undefined)
+      void loadGuide($).catch(() => undefined)
+    })
     $.clock.every(60_000, () => void scanOthers($).catch(() => undefined))
     void scanOthers($).catch(() => undefined)
     if (e.isInteractive && db?.items.some(isOpen)) void show($, false)
@@ -379,7 +482,9 @@ export const register: Register = (on, options: PluginOptions) => {
   on('prompt.compose', async ($, e, next) => {
     const r = await next(e)
     if (r.sections.some(s => s.id === 'todo:protocol')) return r
-    return { sections: [...r.sections, { id: 'todo:protocol', text: PROTOCOL, scope: 'session' as const }] }
+    const rules = guidanceText(await read($, guidance))
+    const text = rules ? `${PROTOCOL}\n\n${rules}` : PROTOCOL
+    return { sections: [...r.sections, { id: 'todo:protocol', text, scope: 'session' as const }] }
   })
 
   on('command.run', { command: 'todo' }, async ($, e) => {
@@ -415,8 +520,10 @@ export const register: Register = (on, options: PluginOptions) => {
     const input = e as unknown as Input
     const pre = await lead($)
     const db = (await load($)) ?? emptyDb('', await $.session.cwd(), '')
-    const section = ['claude', 'user', 'external'].includes(String(input.section)) ? (input.section as Section) : undefined
-    return { result: pre + overview(db, { section, includeDone: input.includeDone === true, path: (await read($, board)).path }) }
+    const section = typeof input.section === 'string' && input.section ? (input.section.toLowerCase() as Section) : undefined
+    return {
+      result: pre + overview(db, { section, includeDone: input.includeDone === true, path: (await read($, board)).path, shared: await shared($) }),
+    }
   })
 
   on('tool.call', { tool: 'mcp__todo__get' }, async ($, e) => {
@@ -435,9 +542,10 @@ export const register: Register = (on, options: PluginOptions) => {
 
   on('tool.call', { tool: 'mcp__todo__add' }, async ($, e) => {
     const input = e as unknown as Input
+    const sharedNow = await shared($)
     let out = { touched: [] as string[], warnings: [] as string[], errors: [] as string[] }
     const db = await commit($, (cur, now) => {
-      const r = addItems(cur, objs(input.items), now)
+      const r = addItems(cur, objs(input.items), now, sharedNow)
       out = r
       return r.db
     })
@@ -458,16 +566,17 @@ export const register: Register = (on, options: PluginOptions) => {
           ...out.errors.map(x => `Error: ${x}`),
           ...out.warnings.map(x => `Warning: ${x}`),
           '',
-          overview(db, {}),
+          overview(db, { shared: sharedNow }),
         ].join('\n'),
     }
   })
 
   on('tool.call', { tool: 'mcp__todo__update' }, async ($, e) => {
     const input = e as unknown as Input
+    const sharedNow = await shared($)
     let out = { touched: [] as string[], warnings: [] as string[], errors: [] as string[] }
     const db = await commit($, (cur, now) => {
-      const r = updateItems(cur, objs(input.updates), input, now)
+      const r = updateItems(cur, objs(input.updates), input, now, sharedNow)
       out = r
       return r.db
     })
@@ -478,11 +587,30 @@ export const register: Register = (on, options: PluginOptions) => {
         pre +
         [
           ...(typeof input.title === 'string' || typeof input.goal === 'string' ? [`List: "${db.title}"${db.goal ? `, goal: ${db.goal}` : ''}`] : []),
+          ...(Array.isArray(input.sections)
+            ? [`Custom sections: ${customSections(db, sharedNow).map(c => `${c.id} ("${c.title}")`).join(', ') || 'none'}`]
+            : []),
           ...(lines.length ? ['Updated:', ...lines.map(i => '  ' + line(i, db.items))] : out.errors.length ? [] : ['No items changed.']),
           ...out.errors.map(x => `Error: ${x}`),
           ...out.warnings.map(x => `Warning: ${x}`),
           `Open: ${db.items.filter(isOpen).length} items; ${counts(db).blocked} blocked.`,
         ].join('\n'),
+    }
+  })
+
+  on('tool.call', { tool: 'mcp__todo__guidance' }, async ($, e) => {
+    const input = e as unknown as Input
+    const from = (await read($, board)).db?.title || (await $.session.id()).slice(0, 8)
+    const asked = ['add', 'replace', 'remove', 'sections'].some(k => Array.isArray(input[k]))
+    const r = asked ? await commitGuide($, input, from) : { g: await loadGuide($), errors: [], changed: false }
+    const text = guidanceText(r.g) || 'No guidance yet.'
+    return {
+      result: [
+        ...(asked ? [r.changed ? 'Guidance saved; every chat reads it from its next request.' : 'Guidance unchanged.'] : []),
+        ...r.errors.map(x => `Error: ${x}`),
+        text,
+        `File: ${await guidePath($)}`,
+      ].join('\n'),
     }
   })
 
@@ -520,7 +648,8 @@ export const register: Register = (on, options: PluginOptions) => {
         <Text wrap="truncate-end">
           {doing ? <Text color="suggestion"> ▶ {doing.id} {doing.title}</Text> : <Text dimColor> {n.claude} open</Text>}
           {n.user ? <Text color="warning"> · ⚑ {n.user} for you</Text> : ''}
-          {n.blocked ? <Text color="error"> · ✖ {n.blocked} blocked</Text> : ''}
+          {n.external ? <Text color="error"> · ⚠ {n.external} to chase</Text> : ''}
+          {n.blocked - n.external > 0 ? <Text color="error"> · ✖ {n.blocked - n.external} blocked</Text> : ''}
         </Text>
       </Box>
     )
@@ -531,6 +660,7 @@ export const register: Register = (on, options: PluginOptions) => {
     const b = await read($, board)
     const v = await read($, view)
     const chats = await read($, others)
+    const g = await read($, guidance)
     const nowMs = await $.clock.now()
     const db = b.db
     const items = db?.items ?? []
@@ -553,7 +683,9 @@ export const register: Register = (on, options: PluginOptions) => {
 
     const STYLE = (i: Item): { mark: string; color?: string } => {
       if (!isOpen(i)) return i.status === 'done' ? { mark: '✓', color: 'success' } : { mark: '–', color: 'inactive' }
+      if (i.section === 'external') return { mark: '⚠', color: 'error' }
       if (isBlocked(i, items)) return { mark: '✖', color: 'error' }
+      if (i.section === 'waiting') return { mark: '◷', color: 'suggestion' }
       if (i.section === 'user') {
         if (i.kind === 'approval') return i.decision === 'discuss' ? { mark: '…', color: 'suggestion' } : { mark: '?', color: 'warning' }
         return { mark: '!', color: 'warning' }
@@ -568,8 +700,9 @@ export const register: Register = (on, options: PluginOptions) => {
         {n?.doing ? <Text color="suggestion">▶ {n.doing} doing  </Text> : ''}
         {n?.user ? <Text color="warning">⚑ {n.user} for you  </Text> : ''}
         {n?.discussing ? <Text color="suggestion">… {n.discussing} discussing  </Text> : ''}
-        {n?.blocked ? <Text color="error">✖ {n.blocked} blocked  </Text> : ''}
-        {n?.external ? <Text color="warning">◷ {n.external} external  </Text> : ''}
+        {n?.waiting ? <Text color="suggestion">◷ {n.waiting} waiting  </Text> : ''}
+        {n?.external ? <Text color="error">⚠ {n.external} to chase  </Text> : ''}
+        {n && n.blocked - n.external > 0 ? <Text color="error">✖ {n.blocked - n.external} blocked  </Text> : ''}
         {n ? <Text dimColor>✓ {n.done}</Text> : ''}
       </Text>
     )
@@ -593,7 +726,7 @@ export const register: Register = (on, options: PluginOptions) => {
         <Box flexDirection="column">
           {header}
           <Text dimColor wrap="wrap">
-            Nothing yet. Claude lists its own tasks (with success criteria), what it needs from you, and external blockers here.
+            Nothing yet. Claude lists its own tasks (with success criteria), what it needs from you, what it is waiting for, and blockers someone has to chase up here.
           </Text>
         </Box>
       )
@@ -634,6 +767,12 @@ export const register: Register = (on, options: PluginOptions) => {
       }
       if (isOpen(i) && i.section === 'external') {
         list.push(<Button key={`res:${i.id}`} label="Resolved" hotkey="x" onPress={() => act($, i.id, 'resolve')} />)
+      }
+      if (isOpen(i) && i.section === 'waiting') {
+        list.push(<Button key={`arr:${i.id}`} label="Arrived" hotkey="x" onPress={() => act($, i.id, 'done')} />)
+      }
+      if (isOpen(i) && !BUILTIN.includes(i.section)) {
+        list.push(<Button key={`done:${i.id}`} label="Done" hotkey="x" onPress={() => act($, i.id, 'done')} />)
       }
       list.push(
         <Button
@@ -782,14 +921,28 @@ export const register: Register = (on, options: PluginOptions) => {
     )
 
     const mine = (s: Section) => open.filter(i => i.section === s)
-    const people = [...new Set(mine('external').map(i => i.who ?? ''))]
+    const byWho = (s: Section) => {
+      const list = mine(s)
+      return [...new Set(list.map(i => i.who ?? ''))].map(who => (
+        <Box key={`w:${s}:${who}`} flexDirection="column">
+          {who ? <Text dimColor wrap="truncate-end">  {who}</Text> : null}
+          {list.filter(i => (i.who ?? '') === who).map(i => row(i, who ? 1 : 0))}
+        </Box>
+      ))
+    }
     const done = [...items].filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated))
     const wanted = chats.reduce((k, c) => k + c.mine.length, 0)
+    const red = (s: Section) => (mine(s).some(i => isBlocked(i, items)) ? 'error' : undefined)
+    const defined = customSections(db, g.sections)
+    const orphans = [...new Set(open.map(i => i.section))]
+      .filter(s => !BUILTIN.includes(s) && !defined.some(c => c.id === s))
+      .map(id => ({ id, title: id }))
+    const customs = [...defined, ...orphans]
 
     return (
       <Box flexDirection="column">
         {header}
-        {section('claude', '1', 'Claude', mine('claude').some(i => isBlocked(i, items)) ? 'error' : undefined, () =>
+        {section('claude', '1', 'Claude', red('claude'), () =>
           mine('claude').length ? tree(mine('claude')).map(x => row(x.i, x.depth)) : <Text dimColor>  nothing open</Text>,
         mine('claude').length)}
         {section('user', '2', 'You', mine('user').length ? 'warning' : undefined, () =>
@@ -797,21 +950,22 @@ export const register: Register = (on, options: PluginOptions) => {
             ? [...mine('user').filter(i => i.kind === 'approval'), ...mine('user').filter(i => i.kind !== 'approval')].map(i => row(i))
             : <Text dimColor>  nothing waits on you</Text>,
         mine('user').length)}
-        {section('external', '3', 'External blockers', mine('external').some(i => isBlocked(i, items)) ? 'error' : undefined, () =>
-          mine('external').length
-            ? people.map(who => (
-                <Box key={`w:${who}`} flexDirection="column">
-                  {who ? <Text dimColor wrap="truncate-end">  {who}</Text> : null}
-                  {mine('external').filter(i => (i.who ?? '') === who).map(i => row(i, who ? 1 : 0))}
-                </Box>
-              ))
-            : <Text dimColor>  none</Text>,
+        {section('waiting', '3', 'Waiting for', red('waiting'), () =>
+          mine('waiting').length ? byWho('waiting') : <Text dimColor>  nothing on its way</Text>,
+        mine('waiting').length)}
+        {section('external', '4', 'External blockers', mine('external').length ? 'error' : undefined, () =>
+          mine('external').length ? byWho('external') : <Text dimColor>  nothing to chase up</Text>,
         mine('external').length)}
-        {done.length ? section('done', '4', 'Done', 'success', () => [
+        {customs.map((c, k) =>
+          section(c.id, ['5', '6', '7'][k] ?? '', c.title, red(c.id), () =>
+            mine(c.id).length ? tree(mine(c.id)).map(x => row(x.i, x.depth)) : <Text dimColor>  empty</Text>,
+          mine(c.id).length),
+        )}
+        {done.length ? section('done', '8', 'Done', 'success', () => [
           ...done.slice(0, 15).map(i => row(i)),
           ...(done.length > 15 ? [<Text key="more" dimColor>  {done.length - 15} older</Text>] : []),
         ], done.length) : null}
-        {chats.length ? section('others', '5', `Other chats${wanted ? `: ${wanted} for you` : ''}`, wanted ? 'warning' : undefined, () =>
+        {chats.length ? section('others', '9', `Other chats${wanted ? `: ${wanted} for you` : ''}`, wanted ? 'warning' : undefined, () =>
           chats.map(c => (
             <Box key={`o:${c.session}`} flexDirection="column">
               <Button
@@ -825,7 +979,8 @@ export const register: Register = (on, options: PluginOptions) => {
               >
                 <Text wrap="truncate-end">  {c.title}</Text>
                 <Text dimColor> {ago(c.updated, nowMs)}</Text>
-                {c.blocked ? <Text color="error"> ✖{c.blocked}</Text> : ''}
+                {c.chase ? <Text color="error"> ⚠{c.chase}</Text> : ''}
+                {c.blocked - c.chase > 0 ? <Text color="error"> ✖{c.blocked - c.chase}</Text> : ''}
               </Button>
               {c.mine.slice(0, 4).map(m => (
                 <Text key={`om:${c.session}:${m.id}`} color="warning" wrap="truncate-end">    {m.kind === 'approval' ? '?' : '!'} {m.id} {m.title}</Text>
@@ -833,11 +988,16 @@ export const register: Register = (on, options: PluginOptions) => {
             </Box>
           )),
         chats.length) : null}
+        {g.rules.length ? section('guidance', '0', 'Your guidance (all chats)', 'inactive', () =>
+          g.rules.map(r => (
+            <Text key={`g:${r.id}`} dimColor wrap="wrap">  {r.id} {r.text}</Text>
+          )),
+        g.rules.length) : null}
         <Box marginTop={1} flexWrap="wrap">
           <Button key="next" plain dimColor hotkey="n" label="next" onPress={() => step(1)} />
           <Text dimColor>  </Text>
           <Button key="prev" plain dimColor hotkey="p" label="prev" onPress={() => step(-1)} />
-          <Text dimColor wrap="wrap">  · o OK · d discuss · y copy · x done · 1-5 fold · #T3 in a prompt</Text>
+          <Text dimColor wrap="wrap">  · o OK · d discuss · y copy · x done · 0-9 fold · #T3 in a prompt</Text>
         </Box>
       </Box>
     )
@@ -846,7 +1006,9 @@ export const register: Register = (on, options: PluginOptions) => {
       const order = [
         ...(v.folded.includes('claude') ? [] : tree(mine('claude')).map(x => x.i.id)),
         ...(v.folded.includes('user') ? [] : mine('user').map(i => i.id)),
+        ...(v.folded.includes('waiting') ? [] : mine('waiting').map(i => i.id)),
         ...(v.folded.includes('external') ? [] : mine('external').map(i => i.id)),
+        ...customs.flatMap(c => (v.folded.includes(c.id) ? [] : tree(mine(c.id)).map(x => x.i.id))),
         ...(v.folded.includes('done') ? [] : done.slice(0, 15).map(i => i.id)),
       ]
       if (!order.length) return

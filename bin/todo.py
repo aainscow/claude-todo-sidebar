@@ -9,7 +9,11 @@ seconds of a change, and Claude hears of every status change made here.
   todo.py [-s SESSION] list [--all]     one line per item
   todo.py [-s SESSION] get T3
   todo.py [-s SESSION] set T9 status=done note="CI passed" [--wake]
-  todo.py [-s SESSION] add external "CI on PR 74028" who=Jenkins [--wake]
+  todo.py [-s SESSION] add waiting "CI on PR 74028" who=Jenkins [--wake]
+  todo.py [-s SESSION] add external "VPN down" who="IT helpdesk"
+  todo.py guidance                      the guidance every chat follows
+  todo.py guidance add "Name the person on anything that waits on a human."
+  todo.py guidance rm G2
 
 -s defaults to the most recently changed file. --wake starts a Claude turn
 when the pane sees the change (if the chat has auto-submit on).
@@ -24,6 +28,11 @@ import tempfile
 
 FIELDS = {"status", "title", "detail", "progress", "who", "body", "why"}
 STATUSES = {"todo", "doing", "waiting", "blocked", "done", "dropped"}
+
+
+BUILTIN = ["claude", "user", "waiting", "external"]
+KIND = {"claude": "task", "user": "action", "waiting": "wait", "external": "blocker"}
+STATUS = {"waiting": "waiting", "external": "blocked"}
 
 
 def data_dir():
@@ -74,6 +83,45 @@ def save(path, db):
     os.replace(tmp, path)
 
 
+def guidance_path():
+    return os.path.join(data_dir(), "shared", "guidance.json")
+
+
+def load_guidance():
+    path = guidance_path()
+    if not os.path.exists(path):
+        return {"version": 1, "rev": 0, "updated": "", "nextId": 1, "rules": [], "sections": []}
+    return load(path)
+
+
+def guidance(args):
+    g = load_guidance()
+    if args.action == "show":
+        for r in g.get("rules", []):
+            print(f"{r['id']:>4} {r['text']}")
+        for s in g.get("sections", []):
+            print(f"  section {s['id']}: {s['title']}")
+        if not g.get("rules") and not g.get("sections"):
+            print("no guidance yet")
+        return
+    path = guidance_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        g = load_guidance()
+        if args.action == "add":
+            n = int(g.get("nextId", 1))
+            g.setdefault("rules", []).append({"id": f"G{n}", "text": args.text, "added": now(), "from": "todo.py"})
+            g["nextId"] = n + 1
+        else:
+            want = args.text.lstrip("#").upper()
+            if not any(r["id"] == want for r in g.get("rules", [])):
+                sys.exit(f"no rule {want}")
+            g["rules"] = [r for r in g["rules"] if r["id"] != want]
+        save(path, g)
+    print("saved; every chat reads it within seconds")
+
+
 def is_open(i):
     return i.get("status") not in ("done", "dropped")
 
@@ -119,12 +167,21 @@ def main():
     st.add_argument("id")
     st.add_argument("pairs", nargs="+")
     st.add_argument("--wake", action="store_true")
+    gd = sub.add_parser("guidance")
+    gd.add_argument("action", nargs="?", default="show", choices=["show", "add", "rm"])
+    gd.add_argument("text", nargs="?", default="")
     ad = sub.add_parser("add")
-    ad.add_argument("section", choices=["claude", "user", "external"])
+    ad.add_argument("section", help="claude, user, waiting, external, or a custom section id")
     ad.add_argument("title")
     ad.add_argument("pairs", nargs="*")
     ad.add_argument("--wake", action="store_true")
     a = ap.parse_args()
+
+    if a.cmd == "guidance":
+        if a.action != "show" and not a.text:
+            sys.exit("guidance add needs the rule's text; rm needs its id")
+        guidance(a)
+        return
 
     if a.cmd == "chats":
         for path in files():
@@ -170,10 +227,12 @@ def main():
             what = f"{old} -> {i['status']}" if i.get("status") != old else "updated"
             text = f"{what}{': ' + note if note else ''}"
         else:
+            valid = BUILTIN + [s["id"] for s in db.get("sections", []) + load_guidance().get("sections", [])]
+            if a.section not in valid:
+                sys.exit(f"no section {a.section!r}; one of {', '.join(valid)}")
             n = int(db.get("nextId", 1))
-            i = {"id": f"T{n}", "section": a.section,
-                 "kind": {"claude": "task", "user": "action", "external": "blocker"}[a.section],
-                 "title": a.title, "status": "waiting" if a.section == "external" else "todo",
+            i = {"id": f"T{n}", "section": a.section, "kind": KIND.get(a.section, "note"),
+                 "title": a.title, "status": STATUS.get(a.section, "todo"),
                  "created": now(), "updated": now(), **pairs}
             db["nextId"] = n + 1
             items.append(i)

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register, RenderChildren } from 'claude-code'
 
-import type { Board, Db, Guidance, Item, OtherChat, Section, View } from '../types'
+import type { Board, Db, Guidance, Item, Section, View } from '../types'
 import {
   BUILTIN,
   addItems,
@@ -39,10 +39,9 @@ const board = atom(
 )
 const view = atom(
   { plugin: 'todo', key: 'view' } as const,
-  { selected: null, discussing: null, folded: ['done', 'others', 'guidance'], compact: false, hidden: false, unplaced: false } as View,
+  { selected: null, discussing: null, folded: ['done', 'guidance'], compact: false, hidden: false, unplaced: false } as View,
   { shape: 'view-1' },
 )
-const others = atom({ plugin: 'todo', key: 'others' } as const, [] as OtherChat[], { shape: 'others-2' })
 const guidance = atom({ plugin: 'todo', key: 'guidance' } as const, emptyGuidance() as Guidance, { shape: 'guidance-1' })
 
 export const PROTOCOL = `# To-do pane (plugin "todo")
@@ -243,7 +242,6 @@ let cfg = { autoSubmit: true, notify: true, staleMs: 30 * 60_000, dataDir: '~/.c
 let chain: Promise<unknown> = Promise.resolve()
 let wakeArmed = false
 let guideMtime = -1
-const scanned = new Map<string, { mtimeMs: number; chat: OtherChat | null }>()
 
 async function iso($: EngineInterface): Promise<string> {
   return new Date(await $.clock.now()).toISOString()
@@ -400,44 +398,6 @@ async function savePrefs($: EngineInterface) {
   await $.store.set('prefs', { folded: v.folded, compact: v.compact })
 }
 
-async function scanOthers($: EngineInterface) {
-  const dir = await dataDir($)
-  const mine = `${(await read($, board)).session}.json`
-  const nowMs = await $.clock.now()
-  const files = (await $.fs.list(dir).catch(() => []))
-    .filter(f => f.kind === 'file' && f.name.endsWith('.json') && f.name !== mine)
-    .filter(f => nowMs - f.mtimeMs < 30 * 86_400_000)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, 40)
-  const list: OtherChat[] = []
-  for (const f of files) {
-    let hit = scanned.get(f.name)
-    if (!hit || hit.mtimeMs !== f.mtimeMs) {
-      let chat: OtherChat | null = null
-      try {
-        const db = normalize(JSON.parse(await $.fs.read(`${dir}/${f.name}`)), f.name.slice(0, -5), '', '')
-        const open = db.items.filter(isOpen)
-        chat = {
-          session: db.session,
-          title: db.title,
-          cwd: db.cwd,
-          updated: db.updated,
-          mine: open.filter(i => i.section === 'user').map(i => ({ id: i.id, title: i.title, kind: i.kind })),
-          blocked: open.filter(i => isBlocked(i, db.items)).length,
-          chase: open.filter(i => i.section === 'external').length,
-          doing: open.find(i => i.section === 'claude' && i.status === 'doing')?.title ?? '',
-        }
-      } catch {
-        chat = null
-      }
-      hit = { mtimeMs: f.mtimeMs, chat }
-      scanned.set(f.name, hit)
-    }
-    if (hit.chat && (hit.chat.mine.length || hit.chat.blocked || hit.chat.chase)) list.push(hit.chat)
-  }
-  await update($, others, () => list)
-}
-
 async function lead($: EngineInterface): Promise<string> {
   const notes = await heard($)
   return notes.length ? `The person changed these in the pane since you last looked:\n${notes.map(n => `- ${n}`).join('\n')}\n\n` : ''
@@ -472,8 +432,6 @@ export const register: Register = (on, options: PluginOptions) => {
       void load($).catch(() => undefined)
       void loadGuide($).catch(() => undefined)
     })
-    $.clock.every(60_000, () => void scanOthers($).catch(() => undefined))
-    void scanOthers($).catch(() => undefined)
     if (e.isInteractive && db?.items.some(isOpen)) void show($, false)
 
     return started
@@ -659,7 +617,6 @@ export const register: Register = (on, options: PluginOptions) => {
     const { Box, Button, Input: Field, Link, Text } = $.ui.resolve(e)
     const b = await read($, board)
     const v = await read($, view)
-    const chats = await read($, others)
     const g = await read($, guidance)
     const nowMs = await $.clock.now()
     const db = b.db
@@ -931,7 +888,6 @@ export const register: Register = (on, options: PluginOptions) => {
       ))
     }
     const done = [...items].filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated))
-    const wanted = chats.reduce((k, c) => k + c.mine.length, 0)
     const red = (s: Section) => (mine(s).some(i => isBlocked(i, items)) ? 'error' : undefined)
     const defined = customSections(db, g.sections)
     const orphans = [...new Set(open.map(i => i.section))]
@@ -965,30 +921,7 @@ export const register: Register = (on, options: PluginOptions) => {
           ...done.slice(0, 15).map(i => row(i)),
           ...(done.length > 15 ? [<Text key="more" dimColor>  {done.length - 15} older</Text>] : []),
         ], done.length) : null}
-        {chats.length ? section('others', '9', `Other chats${wanted ? `: ${wanted} for you` : ''}`, wanted ? 'warning' : undefined, () =>
-          chats.map(c => (
-            <Box key={`o:${c.session}`} flexDirection="column">
-              <Button
-                key={`oc:${c.session}`}
-                plain
-                onPress={async press => {
-                  const cmd = `cd ${c.cwd || '.'} && claude --resume ${c.session}`
-                  const r = await $.ui.copy({ text: cmd, surface: press.surface })
-                  $.ui.toast(r.isCopied ? `Copied: ${cmd}` : cmd)
-                }}
-              >
-                <Text wrap="truncate-end">  {c.title}</Text>
-                <Text dimColor> {ago(c.updated, nowMs)}</Text>
-                {c.chase ? <Text color="error"> ⚠{c.chase}</Text> : ''}
-                {c.blocked - c.chase > 0 ? <Text color="error"> ✖{c.blocked - c.chase}</Text> : ''}
-              </Button>
-              {c.mine.slice(0, 4).map(m => (
-                <Text key={`om:${c.session}:${m.id}`} color="warning" wrap="truncate-end">    {m.kind === 'approval' ? '?' : '!'} {m.id} {m.title}</Text>
-              ))}
-            </Box>
-          )),
-        chats.length) : null}
-        {g.rules.length ? section('guidance', '0', 'Your guidance (all chats)', 'inactive', () =>
+        {g.rules.length ? section('guidance', '9', 'Your guidance (all chats)', 'inactive', () =>
           g.rules.map(r => (
             <Text key={`g:${r.id}`} dimColor wrap="wrap">  {r.id} {r.text}</Text>
           )),
@@ -997,7 +930,7 @@ export const register: Register = (on, options: PluginOptions) => {
           <Button key="next" plain dimColor hotkey="n" label="next" onPress={() => step(1)} />
           <Text dimColor>  </Text>
           <Button key="prev" plain dimColor hotkey="p" label="prev" onPress={() => step(-1)} />
-          <Text dimColor wrap="wrap">  · o OK · d discuss · y copy · x done · 0-9 fold · #T3 in a prompt</Text>
+          <Text dimColor wrap="wrap">  · o OK · d discuss · y copy · x done · 1-9 fold · #T3 in a prompt</Text>
         </Box>
       </Box>
     )

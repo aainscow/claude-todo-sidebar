@@ -105,23 +105,11 @@ export type View = {
   unplaced: boolean
 }
 
-export type OtherChat = {
-  session: string
-  title: string
-  cwd: string
-  updated: string
-  mine: { id: string; title: string; kind: Kind }[]
-  blocked: number
-  chase: number
-  doing: string
-}
-
 declare module 'claude-code' {
   interface PluginState {
     todo: {
       board: Shaped<Board>
       view: Shaped<View>
-      others: Shaped<OtherChat[]>
       guidance: Shaped<Guidance>
     }
   }

@@ -5,7 +5,6 @@ The todo plugin keeps one JSON file per chat in $CLAUDE_TODO_DIR (default
 ~/.claude/todo), named <session-id>.json. The pane re-reads it within a few
 seconds of a change, and Claude hears of every status change made here.
 
-  todo.py chats                         chats with open items, newest first
   todo.py [-s SESSION] list [--all]     one line per item
   todo.py [-s SESSION] get T3
   todo.py [-s SESSION] set T9 status=done note="CI passed" [--wake]
@@ -158,7 +157,6 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-s", "--session")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("chats")
     ls = sub.add_parser("list")
     ls.add_argument("--all", action="store_true")
     g = sub.add_parser("get")
@@ -181,16 +179,6 @@ def main():
         if a.action != "show" and not a.text:
             sys.exit("guidance add needs the rule's text; rm needs its id")
         guidance(a)
-        return
-
-    if a.cmd == "chats":
-        for path in files():
-            db = load(path)
-            open_items = [i for i in db.get("items", []) if is_open(i)]
-            if not open_items:
-                continue
-            mine = sum(i["section"] == "user" for i in open_items)
-            print(f"{os.path.basename(path)[:-5]}  {db.get('title', '')!r}  {len(open_items)} open, {mine} for you  ({db.get('cwd', '')})")
         return
 
     path = pick(a.session)

@@ -30,14 +30,13 @@ Answer `y` to add the marketplace, then pick the user scope so every chat loads 
 | Show or hide the sidebar | the pane's close mark; the **To-do** button in the band above the prompt | `/todo` (toggles), `/todo hide`; `t` on the band |
 | Focus the sidebar | click it | `ctrl+x tab` (Esc gives the keys back) |
 | Collapse the whole pane to a summary | `[–]` / `[+]` | `c`, or `/todo compact` |
-| Fold a section | click its heading | `1` Claude, `2` You, `3` Waiting for, `4` External, `5`-`7` custom sections, `8` Done, `9` Other chats, `0` Guidance |
+| Fold a section | click its heading | `1` Claude, `2` You, `3` Waiting for, `4` External, `5`-`7` custom sections, `8` Done, `9` Guidance |
 | Move between items, open one | click a row | `n` / `p`, Enter |
 | OK, Discuss, Copy, Done/Arrived/Resolved, Reopen | the buttons under an open item | `o`, `d`, `y`, `x`, `r` |
 
 * When the pane is closed, or the terminal is too narrow for it, a one-line band above the prompt shows what Claude is doing, how many items wait on you, and how many are blocked.
 * When you press OK, Done or Resolved, or send a Discuss comment, Claude is told at once: a turn is queued until Claude is idle. Your changes also reach Claude with your next prompt and in every to-do tool result.
 * Typing `#T3` in a prompt hands Claude that item's full detail.
-* **Other chats** lists the other chats that have items waiting on you or blocked. Pressing one copies its `claude --resume` command.
 * New approvals raise a toast and a desktop notification.
 
 ## For Claude
@@ -56,7 +55,7 @@ The shared guidance is in `<data folder>/shared/guidance.json`.
 
 The data is one file per chat: `$CLAUDE_TODO_DIR/<session-id>.json`. Without that variable it goes in the `dataDir` option, which defaults to `~/.claude/todo`. `/todo path` prints this chat's file.
 
-Scripts and background jobs can update the file with `bin/todo.py`. It does `chats`, `list`, `get`, `set T9 status=done note=...` and `add external "title" who=...`, and `--wake` starts a Claude turn. The pane re-reads the file within 3 seconds, and Claude is told what changed.
+Scripts and background jobs can update the file with `bin/todo.py`. It does `list`, `get`, `set T9 status=done note=...` and `add external "title" who=...`, and `--wake` starts a Claude turn. The pane re-reads the file within 3 seconds, and Claude is told what changed.
 
 ## Options
 

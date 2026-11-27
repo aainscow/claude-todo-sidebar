@@ -1,0 +1,14 @@
+{
+  "name": "claude-todo-sidebar",
+  "description": "The todo sidebar mod for Claude Code",
+  "owner": {
+    "name": "Alex Ainscow (aainscow)"
+  },
+  "plugins": [
+    {
+      "name": "todo",
+      "source": "./",
+      "description": "A to-do sidebar the agent keeps in a per-chat file: its tasks with success criteria, your approvals, and external blockers"
+    }
+  ]
+}

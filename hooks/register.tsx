@@ -1,0 +1,859 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, PluginOptions, Register, RenderChildren } from 'claude-code'
+
+import type { Board, Db, Item, OtherChat, Section, View } from '../types'
+import {
+  addItems,
+  ago,
+  blocks,
+  counts,
+  criteriaCount,
+  describe,
+  emptyDb,
+  find,
+  isBlocked,
+  isOpen,
+  line,
+  markExternal,
+  normalize,
+  openBlockers,
+  overview,
+  sorted,
+  takeUnseen,
+  updateItems,
+  userAct,
+} from './db'
+import type { UserAct } from './db'
+
+const PANE = 'todo'
+const TITLE = 'To-do'
+const REF = /#(T\d+)\b/gi
+
+const board = atom(
+  { plugin: 'todo', key: 'board' } as const,
+  { path: '', session: '', db: null, mtimeMs: 0, error: '' } as Board,
+  { shape: 'board-1' },
+)
+const view = atom(
+  { plugin: 'todo', key: 'view' } as const,
+  { selected: null, discussing: null, folded: ['done', 'others'], compact: false, hidden: false, unplaced: false } as View,
+  { shape: 'view-1' },
+)
+const others = atom({ plugin: 'todo', key: 'others' } as const, [] as OtherChat[], { shape: 'others-1' })
+
+export const PROTOCOL = `# To-do pane (plugin "todo")
+The person sees a to-do sidebar beside this chat. It is kept in a per-chat file, not in this transcript, and you maintain it with mcp__todo__list, mcp__todo__get, mcp__todo__add and mcp__todo__update (use these, not any built-in todo tool). It is your plan, your status report to the person and your honesty check, so update it in the same turn as the work:
+- Sections: "claude" for your own work; "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), with the exact text or action in body and why; kind "action" for things only they can do; "external" for blockers outside you both (CI, reviewers, other teams, long jobs), with who naming the person or system.
+- Give every claude task concrete, checkable success criteria and refs to the designs, plans, PRs, trackers and files it rests on. Check each criterion with evidence as you verify it. A task is only done when every criterion passes; otherwise say what is left, or drop it with a reason.
+- Keep exactly one task "doing" while you work, with progress saying what you are on now; log notable steps with note.
+- When a task waits on an approval, an action or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red. Do not ask for approval only in chat: add the approval, then wait for it.
+- The person answers in the pane (OK, Discuss with a comment, Done, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals; for Discuss, answer their comment and revise body if needed (which asks again).
+- Before ending a turn, make the list match reality: nothing stale in doing, blockers current. After a compaction or when unsure, call mcp__todo__list rather than trusting memory. The person refers to items as #T<n>.
+- Early in a chat with real work, set the list's title and goal (mcp__todo__update, top-level title/goal). Trivial one-step requests need no items. A subagent leaves the list alone unless its task says otherwise.`
+
+const ITEM_SCHEMA = {
+  section: { type: 'string', enum: ['claude', 'user', 'external'] },
+  kind: { type: 'string', enum: ['task', 'approval', 'action', 'blocker'] },
+  title: { type: 'string', description: 'One line' },
+  status: { type: 'string', enum: ['todo', 'doing', 'waiting', 'blocked', 'done', 'dropped'] },
+  detail: { type: 'string' },
+  body: { type: 'string', description: 'Approval: the exact text or action the person approves' },
+  why: { type: 'string' },
+  who: { type: 'string', description: 'Person (name and login) or system it waits on' },
+  parent: { type: 'string', description: 'Id of the task this is a step of' },
+  progress: { type: 'string', description: 'What you are on now' },
+  blockedBy: { type: 'array', items: { type: 'string' } },
+  refs: {
+    type: 'array',
+    items: {
+      anyOf: [
+        { type: 'string' },
+        { type: 'object', properties: { label: { type: 'string' }, url: { type: 'string' }, path: { type: 'string' } } },
+      ],
+    },
+    description: 'URLs or paths of designs, plans, PRs, trackers, files',
+  },
+}
+
+const TOOLS = [
+  {
+    name: 'list',
+    description:
+      "Overview of this chat's to-do list (the sidebar the person sees): one line per open item with id, " +
+      'section, status, criteria progress and blockers, and first anything the person changed in the pane ' +
+      'since you last looked. section filters; includeDone adds finished items. Use get for full detail.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        section: { type: 'string', enum: ['claude', 'user', 'external'] },
+        includeDone: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'get',
+    description:
+      'Full detail of to-do items by id (T3 or #T3): detail, approval body and decision, success criteria ' +
+      'with evidence, refs, what each waits on and holds up, subtasks and log.',
+    inputSchema: {
+      type: 'object',
+      properties: { ids: { type: 'array', items: { type: 'string' } } },
+      required: ['ids'],
+    },
+  },
+  {
+    name: 'add',
+    description:
+      'Add items to the to-do sidebar; returns their ids. section claude: your own work, with criteria ' +
+      '(success criteria, each a checkable statement) and refs. section user: kind approval (the person ' +
+      'presses OK on body, the exact text or action, or discusses it) or kind action (something only they ' +
+      'can do). section external: blockers outside you both, with who. blocks lists existing ids that now ' +
+      'wait on the new item (adds it to their blockedBy). The person is notified of new user items.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              ...ITEM_SCHEMA,
+              criteria: { type: 'array', items: { type: 'string' } },
+              blocks: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['section', 'title'],
+          },
+        },
+      },
+      required: ['items'],
+    },
+  },
+  {
+    name: 'update',
+    description:
+      'Change to-do items, one entry per item by id; fields left out stay, "" clears a text field. ' +
+      'status: todo, doing, waiting, blocked, done, dropped. progress: what you are on now. note: appended ' +
+      'to the log. Criteria: addCriteria, criteria (replaces all), check [{n (1-based), state pass|fail|todo, ' +
+      'evidence}]. A claude task cannot be marked done while any criterion is not pass, unless force: true ' +
+      'with a note saying why. blockedBy (replaces), addBlockedBy, removeBlockedBy; refs (replaces), addRefs. ' +
+      'Changing an approval body asks for the OK again. remove: true deletes an item made by mistake ' +
+      '(otherwise prefer dropped). Top-level title and goal name the list and the chat\'s goal.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        goal: { type: 'string' },
+        updates: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              ...ITEM_SCHEMA,
+              note: { type: 'string' },
+              criteria: { type: 'array', items: { type: 'string' } },
+              addCriteria: { type: 'array', items: { type: 'string' } },
+              check: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    n: { type: 'number' },
+                    state: { type: 'string', enum: ['pass', 'fail', 'todo'] },
+                    evidence: { type: 'string' },
+                  },
+                  required: ['n', 'state'],
+                },
+              },
+              addBlockedBy: { type: 'array', items: { type: 'string' } },
+              removeBlockedBy: { type: 'array', items: { type: 'string' } },
+              addRefs: ITEM_SCHEMA.refs,
+              force: { type: 'boolean' },
+              remove: { type: 'boolean' },
+            },
+            required: ['id'],
+          },
+        },
+      },
+    },
+  },
+] as const
+
+type Input = Record<string, unknown>
+const objs = (v: unknown): Input[] =>
+  Array.isArray(v) ? (v.filter(x => x && typeof x === 'object') as Input[]) : []
+
+let cfg = { autoSubmit: true, notify: true, staleMs: 30 * 60_000, dataDir: '~/.claude/todo' }
+let chain: Promise<unknown> = Promise.resolve()
+let wakeArmed = false
+const scanned = new Map<string, { mtimeMs: number; chat: OtherChat | null }>()
+
+async function iso($: EngineInterface): Promise<string> {
+  return new Date(await $.clock.now()).toISOString()
+}
+
+function serial<T>(fn: () => Promise<T>): Promise<T> {
+  const run = chain.then(fn, fn)
+  chain = run.catch(() => undefined)
+  return run
+}
+
+async function dataDir($: EngineInterface): Promise<string> {
+  let dir = (await $.env.get('CLAUDE_TODO_DIR')) || cfg.dataDir
+  if (dir.startsWith('~')) dir = ((await $.env.get('HOME')) ?? '') + dir.slice(1)
+  return dir.replace(/\/+$/, '')
+}
+
+function status($: EngineInterface, db: Db | null) {
+  const n = db ? counts(db) : undefined
+  $.ui.status(n && (n.user || n.blocked) ? `to-do: ${n.user ? `⚑${n.user} for you` : ''}${n.user && n.blocked ? ' ' : ''}${n.blocked ? `✖${n.blocked} blocked` : ''}` : undefined)
+}
+
+// Reads the chat's file again when it changed underneath (another chat, a
+// script, the CLI) or when the session id changed (/clear).
+async function load($: EngineInterface): Promise<Db | null> {
+  const session = await $.session.id()
+  const path = `${await dataDir($)}/${session}.json`
+  const b = await read($, board)
+  const same = b.session === session && b.path === path
+  const st = await $.fs.stat(path).catch(() => undefined)
+  if (!st) {
+    if (!same) await update($, board, () => ({ path, session, db: null, mtimeMs: 0, error: '' }))
+    return same ? b.db : null
+  }
+  if (same && st.mtimeMs === b.mtimeMs) return b.db
+  try {
+    const now = await iso($)
+    const fresh = normalize(JSON.parse(await $.fs.read(path)), session, await $.session.cwd(), now)
+    const { db, wake } = same ? markExternal(b.db, fresh) : { db: fresh, wake: [] }
+    await update($, board, () => ({ path, session, db, mtimeMs: st.mtimeMs, error: '' }))
+    status($, db)
+    if (wake.length) queueWake($)
+    return db
+  } catch (err) {
+    await update($, board, x => ({ ...x, path, session, mtimeMs: st.mtimeMs, error: `cannot read ${path}: ${String(err)}` }))
+    return same ? b.db : null
+  }
+}
+
+async function save($: EngineInterface, db: Db) {
+  const { path } = await read($, board)
+  await $.fs.write(path, JSON.stringify(db, null, 1) + '\n')
+  const st = await $.fs.stat(path).catch(() => undefined)
+  await update($, board, x => ({ ...x, db, mtimeMs: st?.mtimeMs ?? x.mtimeMs, error: '' }))
+  status($, db)
+}
+
+// One change at a time, always on the file's latest contents.
+async function commit($: EngineInterface, change: (db: Db, now: string) => Db): Promise<Db> {
+  return serial(async () => {
+    const now = await iso($)
+    const cur = (await load($)) ?? emptyDb((await read($, board)).session, await $.session.cwd(), now)
+    const next = change(cur, now)
+    if (next !== cur && next.rev !== cur.rev) await save($, next)
+    return next
+  })
+}
+
+async function heard($: EngineInterface): Promise<string[]> {
+  let notes: string[] = []
+  await commit($, db => {
+    const r = takeUnseen(db)
+    notes = r.notes
+    return r.notes.length ? { ...r.db, rev: db.rev + 1 } : db
+  })
+  return notes
+}
+
+// Starts a turn for what the person did in the pane. The plugin's own prompt
+// skips its own prompt.submit hook, so the text carries the changes; when
+// Claude has already read them (a tool call in the meantime) nothing is sent.
+function queueWake($: EngineInterface) {
+  if (!cfg.autoSubmit || wakeArmed) return
+  wakeArmed = true
+  $.clock.after(1500, async () => {
+    wakeArmed = false
+    const notes = await heard($)
+    if (notes.length) {
+      void $.prompt.submit({
+        text: `[to-do pane] What I did in the pane:\n${notes.map(n => `- ${n}`).join('\n')}`,
+        asUser: true,
+      })
+    }
+  })
+}
+
+async function act($: EngineInterface, id: string, kind: UserAct, text = '') {
+  await commit($, (db, now) => userAct(db, id, kind, now, text))
+  await update($, view, v => ({ ...v, discussing: null }))
+  queueWake($)
+  $.ui.toast(cfg.autoSubmit ? `#${id}: Claude is told` : `#${id}: Claude hears on your next prompt`)
+}
+
+async function show($: EngineInterface, asked: boolean) {
+  const v = await read($, view)
+  if (!asked && v.hidden) return
+  const r = await $.ui.open({ id: PANE, title: TITLE, ...(asked ? { focus: true as const } : {}) })
+  await update($, view, x => ({ ...x, hidden: false, unplaced: !r.isPlaced }))
+}
+
+async function savePrefs($: EngineInterface) {
+  const v = await read($, view)
+  await $.store.set('prefs', { folded: v.folded, compact: v.compact })
+}
+
+async function scanOthers($: EngineInterface) {
+  const dir = await dataDir($)
+  const mine = `${(await read($, board)).session}.json`
+  const nowMs = await $.clock.now()
+  const files = (await $.fs.list(dir).catch(() => []))
+    .filter(f => f.kind === 'file' && f.name.endsWith('.json') && f.name !== mine)
+    .filter(f => nowMs - f.mtimeMs < 30 * 86_400_000)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, 40)
+  const list: OtherChat[] = []
+  for (const f of files) {
+    let hit = scanned.get(f.name)
+    if (!hit || hit.mtimeMs !== f.mtimeMs) {
+      let chat: OtherChat | null = null
+      try {
+        const db = normalize(JSON.parse(await $.fs.read(`${dir}/${f.name}`)), f.name.slice(0, -5), '', '')
+        const open = db.items.filter(isOpen)
+        chat = {
+          session: db.session,
+          title: db.title,
+          cwd: db.cwd,
+          updated: db.updated,
+          mine: open.filter(i => i.section === 'user').map(i => ({ id: i.id, title: i.title, kind: i.kind })),
+          blocked: open.filter(i => isBlocked(i, db.items)).length,
+          doing: open.find(i => i.section === 'claude' && i.status === 'doing')?.title ?? '',
+        }
+      } catch {
+        chat = null
+      }
+      hit = { mtimeMs: f.mtimeMs, chat }
+      scanned.set(f.name, hit)
+    }
+    if (hit.chat && (hit.chat.mine.length || hit.chat.blocked)) list.push(hit.chat)
+  }
+  await update($, others, () => list)
+}
+
+async function lead($: EngineInterface): Promise<string> {
+  const notes = await heard($)
+  return notes.length ? `The person changed these in the pane since you last looked:\n${notes.map(n => `- ${n}`).join('\n')}\n\n` : ''
+}
+
+export const register: Register = (on, options: PluginOptions) => {
+  cfg = {
+    autoSubmit: options.autoSubmit !== false,
+    notify: options.notify !== false,
+    staleMs: Number(options.staleMinutes ?? 30) * 60_000,
+    dataDir: String(options.dataDir || '~/.claude/todo'),
+  }
+
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    await $.command.register({
+      name: 'todo',
+      description: 'Show or hide the to-do sidebar; /todo compact, /todo path',
+    })
+    for (const t of TOOLS) await $.tool.register({ ...t, isDeferred: false })
+    const prefs = (await $.store.get('prefs')) as Partial<View> | undefined
+    if (prefs) {
+      await update($, view, v => ({
+        ...v,
+        folded: Array.isArray(prefs.folded) ? prefs.folded : v.folded,
+        compact: prefs.compact === true,
+      }))
+    }
+    const db = await load($)
+    $.clock.every(3000, () => void load($).catch(() => undefined))
+    $.clock.every(60_000, () => void scanOthers($).catch(() => undefined))
+    void scanOthers($).catch(() => undefined)
+    if (e.isInteractive && db?.items.some(isOpen)) void show($, false)
+
+    return started
+  })
+
+  on('prompt.compose', async ($, e, next) => {
+    const r = await next(e)
+    if (r.sections.some(s => s.id === 'todo:protocol')) return r
+    return { sections: [...r.sections, { id: 'todo:protocol', text: PROTOCOL, scope: 'session' as const }] }
+  })
+
+  on('command.run', { command: 'todo' }, async ($, e) => {
+    const arg = e.args.trim()
+    if (arg === 'path') {
+      const b = await read($, board)
+      return { text: `To-do file: ${b.path || '(none yet)'}\nCLI: python3 ${$.plugin.root}/bin/todo.py --help` }
+    }
+    if (arg === 'compact') {
+      await update($, view, v => ({ ...v, compact: !v.compact }))
+      await savePrefs($)
+      await show($, true)
+      return { text: 'To-do sidebar: compact toggled.' }
+    }
+    const open = (await $.ui.panes()).some(p => p.id === PANE && p.isPlaced)
+    if ((arg === '' && open) || arg === 'hide') {
+      await $.ui.close({ id: PANE })
+      await update($, view, v => ({ ...v, hidden: true }))
+      return { text: 'To-do sidebar hidden; /todo brings it back.' }
+    }
+    await show($, true)
+    return { text: 'To-do sidebar shown (ctrl+x tab to focus it, ctrl+x x to close).' }
+  })
+
+  on('ui.close', async ($, e, next) => {
+    if (e.id === PANE && e.origin.kind === 'person') {
+      await update($, view, v => ({ ...v, hidden: true }))
+    }
+    return next(e)
+  })
+
+  on('tool.call', { tool: 'mcp__todo__list' }, async ($, e) => {
+    const input = e as unknown as Input
+    const pre = await lead($)
+    const db = (await load($)) ?? emptyDb('', await $.session.cwd(), '')
+    const section = ['claude', 'user', 'external'].includes(String(input.section)) ? (input.section as Section) : undefined
+    return { result: pre + overview(db, { section, includeDone: input.includeDone === true, path: (await read($, board)).path }) }
+  })
+
+  on('tool.call', { tool: 'mcp__todo__get' }, async ($, e) => {
+    const input = e as unknown as Input
+    const pre = await lead($)
+    const db = await load($)
+    const want = (Array.isArray(input.ids) ? input.ids : []).map(x => String(x).replace(/^#/, '').toUpperCase())
+    const text = want
+      .map(id => {
+        const i = db ? find(db.items, id) : undefined
+        return i && db ? describe(i, db.items) : `${id}: no such item`
+      })
+      .join('\n\n')
+    return { result: pre + (text || 'Pass ids, e.g. ["T3"].') }
+  })
+
+  on('tool.call', { tool: 'mcp__todo__add' }, async ($, e) => {
+    const input = e as unknown as Input
+    let out = { touched: [] as string[], warnings: [] as string[], errors: [] as string[] }
+    const db = await commit($, (cur, now) => {
+      const r = addItems(cur, objs(input.items), now)
+      out = r
+      return r.db
+    })
+    const added = out.touched.map(id => find(db.items, id)).filter((i): i is Item => !!i)
+    const forYou = added.filter(i => i.section === 'user')
+    if (forYou.length) {
+      const what = forYou.map(i => `${i.id} ${i.title}`).join('; ')
+      $.ui.toast(`Claude needs you: ${what}`)
+      if (cfg.notify) void $.ui.notify(`Claude needs you: ${what}`).catch(() => undefined)
+    }
+    if (added.length) void show($, false)
+    const pre = await lead($)
+    return {
+      result:
+        pre +
+        [
+          added.length ? `Added: ${added.map(i => i.id).join(', ')}` : 'Nothing added.',
+          ...out.errors.map(x => `Error: ${x}`),
+          ...out.warnings.map(x => `Warning: ${x}`),
+          '',
+          overview(db, {}),
+        ].join('\n'),
+    }
+  })
+
+  on('tool.call', { tool: 'mcp__todo__update' }, async ($, e) => {
+    const input = e as unknown as Input
+    let out = { touched: [] as string[], warnings: [] as string[], errors: [] as string[] }
+    const db = await commit($, (cur, now) => {
+      const r = updateItems(cur, objs(input.updates), input, now)
+      out = r
+      return r.db
+    })
+    const pre = await lead($)
+    const lines = out.touched.map(id => find(db.items, id)).filter((i): i is Item => !!i)
+    return {
+      result:
+        pre +
+        [
+          ...(typeof input.title === 'string' || typeof input.goal === 'string' ? [`List: "${db.title}"${db.goal ? `, goal: ${db.goal}` : ''}`] : []),
+          ...(lines.length ? ['Updated:', ...lines.map(i => '  ' + line(i, db.items))] : out.errors.length ? [] : ['No items changed.']),
+          ...out.errors.map(x => `Error: ${x}`),
+          ...out.warnings.map(x => `Warning: ${x}`),
+          `Open: ${db.items.filter(isOpen).length} items; ${counts(db).blocked} blocked.`,
+        ].join('\n'),
+    }
+  })
+
+  // Pane changes Claude has not heard of, and any #T3 the prompt names, ride
+  // along with the prompt as context.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command) return next(e)
+    const context: string[] = []
+    const notes = await heard($).catch(() => [] as string[])
+    if (notes.length) {
+      context.push(`To-do pane: the person changed these since you last looked (act on them):\n${notes.map(n => `- ${n}`).join('\n')}`)
+    }
+    const db = (await read($, board)).db
+    const wanted = [...new Set([...e.text.matchAll(REF)].map(m => (m[1] ?? '').toUpperCase()))]
+    const found = db ? wanted.map(id => find(db.items, id)).filter((i): i is Item => !!i) : []
+    if (db && found.length) {
+      context.push(`To-do items the prompt names:\n\n${found.map(i => describe(i, db.items)).join('\n\n')}`)
+    }
+    return context.length ? next({ ...e, context: [...(e.context ?? []), ...context] }) : next(e)
+  })
+
+  // Stands in for the pane while it is closed or waits for room.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const v = await read($, view)
+    const db = (await read($, board)).db
+    if (e.props.hasSurvey || !db || !db.items.some(isOpen)) return next(e)
+    const placed = !v.hidden && (await $.ui.panes()).some(p => p.id === PANE && p.isPlaced)
+    if (placed) return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const n = counts(db)
+    const doing = db.items.find(i => i.section === 'claude' && i.status === 'doing')
+    return (
+      <Box>
+        <Button key="show" plain hotkey="t" label="To-do" onPress={() => show($, true)} />
+        <Text wrap="truncate-end">
+          {doing ? <Text color="suggestion"> ▶ {doing.id} {doing.title}</Text> : <Text dimColor> {n.claude} open</Text>}
+          {n.user ? <Text color="warning"> · ⚑ {n.user} for you</Text> : ''}
+          {n.blocked ? <Text color="error"> · ✖ {n.blocked} blocked</Text> : ''}
+        </Text>
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Button, Input: Field, Link, Text } = $.ui.resolve(e)
+    const b = await read($, board)
+    const v = await read($, view)
+    const chats = await read($, others)
+    const nowMs = await $.clock.now()
+    const db = b.db
+    const items = db?.items ?? []
+    const n = db ? counts(db) : undefined
+    const glance = v.compact || e.props.placement === 'widget'
+
+    const select = (id: string) =>
+      update($, view, x => ({ ...x, selected: x.selected === id ? null : id, discussing: null }))
+    const fold = async (key: string) => {
+      await update($, view, x => ({
+        ...x,
+        folded: x.folded.includes(key) ? x.folded.filter(k => k !== key) : [...x.folded, key],
+      }))
+      await savePrefs($)
+    }
+    const compact = async () => {
+      await update($, view, x => ({ ...x, compact: !x.compact }))
+      await savePrefs($)
+    }
+
+    const STYLE = (i: Item): { mark: string; color?: string } => {
+      if (!isOpen(i)) return i.status === 'done' ? { mark: '✓', color: 'success' } : { mark: '–', color: 'inactive' }
+      if (isBlocked(i, items)) return { mark: '✖', color: 'error' }
+      if (i.section === 'user') {
+        if (i.kind === 'approval') return i.decision === 'discuss' ? { mark: '…', color: 'suggestion' } : { mark: '?', color: 'warning' }
+        return { mark: '!', color: 'warning' }
+      }
+      if (i.status === 'doing') return { mark: '▶', color: 'suggestion' }
+      if (i.status === 'waiting') return { mark: '…', color: 'warning' }
+      return { mark: '·' }
+    }
+
+    const counter = (
+      <Text wrap="truncate-end">
+        {n?.doing ? <Text color="suggestion">▶ {n.doing} doing  </Text> : ''}
+        {n?.user ? <Text color="warning">⚑ {n.user} for you  </Text> : ''}
+        {n?.discussing ? <Text color="suggestion">… {n.discussing} discussing  </Text> : ''}
+        {n?.blocked ? <Text color="error">✖ {n.blocked} blocked  </Text> : ''}
+        {n?.external ? <Text color="warning">◷ {n.external} external  </Text> : ''}
+        {n ? <Text dimColor>✓ {n.done}</Text> : ''}
+      </Text>
+    )
+
+    const header = (
+      <Box key="header" flexDirection="column">
+        <Box>
+          <Box flexGrow={1}>
+            <Text bold wrap="truncate-end">{db?.title || TITLE}</Text>
+          </Box>
+          <Button key="compact" plain dimColor hotkey="c" label={glance ? '[+]' : '[–]'} onPress={compact} />
+        </Box>
+        {db?.goal ? <Text dimColor wrap="wrap">Goal: {db.goal}</Text> : null}
+        {counter}
+        {b.error ? <Text color="error" wrap="wrap">{b.error}</Text> : null}
+      </Box>
+    )
+
+    if (!db || items.length === 0) {
+      return (
+        <Box flexDirection="column">
+          {header}
+          <Text dimColor wrap="wrap">
+            Nothing yet. Claude lists its own tasks (with success criteria), what it needs from you, and external blockers here.
+          </Text>
+        </Box>
+      )
+    }
+
+    const open = sorted(items).filter(isOpen)
+    const doingNow = open.filter(i => i.section === 'claude' && i.status === 'doing')
+    const forYou = open.filter(i => i.section === 'user')
+
+    if (glance) {
+      return (
+        <Box flexDirection="column">
+          {header}
+          {doingNow.map(i => (
+            <Text key={`g:${i.id}`} color="suggestion" wrap="truncate-end">
+              ▶ {i.id} {i.title}{i.progress ? ` — ${i.progress}` : ''}
+            </Text>
+          ))}
+          {forYou.map(i => (
+            <Text key={`g:${i.id}`} color="warning" wrap="truncate-end">
+              {STYLE(i).mark} {i.id} {i.title}
+            </Text>
+          ))}
+          {open.filter(i => i.section !== 'user' && isBlocked(i, items)).map(i => (
+            <Text key={`g:${i.id}`} color="error" wrap="truncate-end">✖ {i.id} {i.title}</Text>
+          ))}
+        </Box>
+      )
+    }
+
+    const buttons = (i: Item) => {
+      const list = []
+      if (isOpen(i) && i.section === 'user' && i.kind === 'approval') {
+        list.push(<Button key={`ok:${i.id}`} label="OK" hotkey="o" variant="primary" onPress={() => act($, i.id, 'approve')} />)
+      }
+      if (isOpen(i) && i.section === 'user' && i.kind !== 'approval') {
+        list.push(<Button key={`done:${i.id}`} label="Done" hotkey="x" variant="primary" onPress={() => act($, i.id, 'done')} />)
+      }
+      if (isOpen(i) && i.section === 'external') {
+        list.push(<Button key={`res:${i.id}`} label="Resolved" hotkey="x" onPress={() => act($, i.id, 'resolve')} />)
+      }
+      list.push(
+        <Button
+          key={`disc:${i.id}`}
+          label="Discuss"
+          hotkey="d"
+          onPress={async () => {
+            await update($, view, x => ({ ...x, discussing: x.discussing === i.id ? null : i.id }))
+            void $.ui.focus({ requestId: PANE, key: `say:${i.id}` }).catch(() => undefined)
+          }}
+        />,
+      )
+      const copyText = i.body ?? i.detail ?? i.title
+      list.push(
+        <Button
+          key={`copy:${i.id}`}
+          label="Copy"
+          hotkey="y"
+          onPress={async press => {
+            const r = await $.ui.copy({ text: copyText, surface: press.surface })
+            $.ui.toast(r.isCopied ? `#${i.id} copied` : `copy failed: ${r.reason}`)
+          }}
+        />,
+      )
+      if (!isOpen(i) && i.section !== 'claude') {
+        list.push(<Button key={`re:${i.id}`} label="Reopen" hotkey="r" onPress={() => act($, i.id, 'reopen')} />)
+      }
+      return list
+    }
+
+    const detail = (i: Item) => {
+      const by = openBlockers(i, items)
+      const holds = blocks(i, items)
+      const c = criteriaCount(i)
+      return (
+        <Box key={`d:${i.id}`} flexDirection="column" paddingLeft={3} marginBottom={1}>
+          {i.progress && isOpen(i) ? <Text color="suggestion" wrap="wrap">Now: {i.progress}</Text> : null}
+          {i.detail ? <Text wrap="wrap">{i.detail}</Text> : null}
+          {i.body ? <Text bold>{i.kind === 'approval' ? 'To approve:' : 'Text:'}</Text> : null}
+          {i.body ? (
+            <Box borderStyle="round" borderColor={i.kind === 'approval' ? 'warning' : undefined} paddingX={1}>
+              <Text wrap="wrap">{i.body}</Text>
+            </Box>
+          ) : null}
+          {i.why ? <Text dimColor wrap="wrap">Why: {i.why}</Text> : null}
+          {i.decision === 'discuss' ? <Text color="suggestion">You asked to discuss this; Claude is revising or answering.</Text> : null}
+          {c.total ? <Text bold>Success criteria {c.pass}/{c.total}</Text> : null}
+          {(i.criteria ?? []).map((cr, k) => (
+            <Box key={`c:${i.id}:${k}`} flexDirection="column">
+              <Text wrap="wrap" color={cr.state === 'pass' ? 'success' : cr.state === 'fail' ? 'error' : undefined}>
+                {cr.state === 'pass' ? '✓' : cr.state === 'fail' ? '✗' : '○'} {cr.text}
+              </Text>
+              {cr.evidence ? <Text dimColor wrap="wrap">    {cr.evidence}</Text> : null}
+            </Box>
+          ))}
+          {by.map(o => (
+            <Text key={`b:${i.id}:${o.id}`} color="error" wrap="wrap">
+              Blocked by {o.id} {o.title}{o.who ? ` (${o.who})` : o.section === 'user' ? ' (you)' : ''}
+            </Text>
+          ))}
+          {holds.map(o => (
+            <Text key={`h:${i.id}:${o.id}`} color="warning" wrap="wrap">Holds up {o.id} {o.title}</Text>
+          ))}
+          {(i.refs ?? []).map((r, k) =>
+            r.url ? (
+              <Box key={`r:${i.id}:${k}`}>
+                <Text dimColor>↗ </Text>
+                <Link href={r.url} label={r.label} />
+              </Box>
+            ) : (
+              <Text key={`r:${i.id}:${k}`} dimColor wrap="wrap">▤ {r.label}</Text>
+            ),
+          )}
+          <Text dimColor wrap="truncate-end">
+            {i.section}/{i.kind} · {i.status}{i.who ? ` · ${i.who}` : ''}{i.parent ? ` · under ${i.parent}` : ''} · updated {ago(i.updated, nowMs)} ago
+          </Text>
+          {(i.log ?? []).slice(-4).map((l, k) => (
+            <Text key={`l:${i.id}:${k}`} dimColor wrap="truncate-end">
+              {ago(l.at, nowMs).padStart(3)} {l.by === 'user' ? 'you' : l.by}: {l.text}
+            </Text>
+          ))}
+          <Box flexWrap="wrap">{buttons(i)}</Box>
+          {v.discussing === i.id ? (
+            <Field
+              key={`say:${i.id}`}
+              autoFocus
+              rows={2}
+              placeholder={`Your comment on #${i.id} for Claude`}
+              submitLabel="send"
+              onSubmit={text => (text.trim() ? act($, i.id, 'discuss', text.trim()) : update($, view, x => ({ ...x, discussing: null })))}
+            />
+          ) : null}
+        </Box>
+      )
+    }
+
+    const row = (i: Item, depth = 0) => {
+      const st = STYLE(i)
+      const c = criteriaCount(i)
+      const by = openBlockers(i, items)
+      const stale = i.status === 'doing' && nowMs - Date.parse(i.updated) > cfg.staleMs
+      const picked = v.selected === i.id
+      const pad = '  '.repeat(depth)
+      return (
+        <Box key={`i:${i.id}`} flexDirection="column">
+          <Button key={`row:${i.id}`} plain dimColor={!isOpen(i)} onPress={() => select(i.id)}>
+            <Text color={st.color} bold={picked}>{pad}{picked ? '▾' : ' '}{st.mark} {i.id} {i.title}</Text>
+            {c.total ? <Text color={c.fail ? 'error' : c.pass === c.total ? 'success' : 'subtle'}> {c.pass}/{c.total}</Text> : ''}
+            {stale ? <Text color="warning"> stale {ago(i.updated, nowMs)}</Text> : ''}
+          </Button>
+          {!picked && isOpen(i) && i.progress && i.status === 'doing' ? (
+            <Text dimColor wrap="truncate-end">{pad}     {i.progress}</Text>
+          ) : null}
+          {!picked && by.length ? (
+            <Text color="error" wrap="truncate-end">{pad}     waits on {by.map(o => `${o.id} ${o.title}`).join(', ')}</Text>
+          ) : null}
+          {picked ? detail(i) : null}
+        </Box>
+      )
+    }
+
+    // A task's steps sit under it, in the same order.
+    const tree = (list: readonly Item[]) => {
+      const here = new Set(list.map(i => i.id))
+      const out: { i: Item; depth: number }[] = []
+      const walk = (parent: string | undefined, depth: number) => {
+        for (const i of list) {
+          const p = i.parent && here.has(i.parent) ? i.parent : undefined
+          if (p !== parent) continue
+          out.push({ i, depth })
+          if (depth < 3) walk(i.id, depth + 1)
+        }
+      }
+      walk(undefined, 0)
+      return out
+    }
+
+    const section = (key: string, hotkey: string, heading: string, color: string | undefined, body: () => RenderChildren, count: number) => (
+      <Box key={`s:${key}`} flexDirection="column" marginTop={1}>
+        <Button key={`fold:${key}`} plain hotkey={hotkey} onPress={() => fold(key)}>
+          <Text bold color={color}>{v.folded.includes(key) ? '▸' : '▾'} {heading}</Text>
+          <Text dimColor> ({count})</Text>
+        </Button>
+        {v.folded.includes(key) ? null : body()}
+      </Box>
+    )
+
+    const mine = (s: Section) => open.filter(i => i.section === s)
+    const people = [...new Set(mine('external').map(i => i.who ?? ''))]
+    const done = [...items].filter(i => !isOpen(i)).sort((a, b) => b.updated.localeCompare(a.updated))
+    const wanted = chats.reduce((k, c) => k + c.mine.length, 0)
+
+    return (
+      <Box flexDirection="column">
+        {header}
+        {section('claude', '1', 'Claude', mine('claude').some(i => isBlocked(i, items)) ? 'error' : undefined, () =>
+          mine('claude').length ? tree(mine('claude')).map(x => row(x.i, x.depth)) : <Text dimColor>  nothing open</Text>,
+        mine('claude').length)}
+        {section('user', '2', 'You', mine('user').length ? 'warning' : undefined, () =>
+          mine('user').length
+            ? [...mine('user').filter(i => i.kind === 'approval'), ...mine('user').filter(i => i.kind !== 'approval')].map(i => row(i))
+            : <Text dimColor>  nothing waits on you</Text>,
+        mine('user').length)}
+        {section('external', '3', 'External blockers', mine('external').some(i => isBlocked(i, items)) ? 'error' : undefined, () =>
+          mine('external').length
+            ? people.map(who => (
+                <Box key={`w:${who}`} flexDirection="column">
+                  {who ? <Text dimColor wrap="truncate-end">  {who}</Text> : null}
+                  {mine('external').filter(i => (i.who ?? '') === who).map(i => row(i, who ? 1 : 0))}
+                </Box>
+              ))
+            : <Text dimColor>  none</Text>,
+        mine('external').length)}
+        {done.length ? section('done', '4', 'Done', 'success', () => [
+          ...done.slice(0, 15).map(i => row(i)),
+          ...(done.length > 15 ? [<Text key="more" dimColor>  {done.length - 15} older</Text>] : []),
+        ], done.length) : null}
+        {chats.length ? section('others', '5', `Other chats${wanted ? `: ${wanted} for you` : ''}`, wanted ? 'warning' : undefined, () =>
+          chats.map(c => (
+            <Box key={`o:${c.session}`} flexDirection="column">
+              <Button
+                key={`oc:${c.session}`}
+                plain
+                onPress={async press => {
+                  const cmd = `cd ${c.cwd || '.'} && claude --resume ${c.session}`
+                  const r = await $.ui.copy({ text: cmd, surface: press.surface })
+                  $.ui.toast(r.isCopied ? `Copied: ${cmd}` : cmd)
+                }}
+              >
+                <Text wrap="truncate-end">  {c.title}</Text>
+                <Text dimColor> {ago(c.updated, nowMs)}</Text>
+                {c.blocked ? <Text color="error"> ✖{c.blocked}</Text> : ''}
+              </Button>
+              {c.mine.slice(0, 4).map(m => (
+                <Text key={`om:${c.session}:${m.id}`} color="warning" wrap="truncate-end">    {m.kind === 'approval' ? '?' : '!'} {m.id} {m.title}</Text>
+              ))}
+            </Box>
+          )),
+        chats.length) : null}
+        <Box marginTop={1} flexWrap="wrap">
+          <Button key="next" plain dimColor hotkey="n" label="next" onPress={() => step(1)} />
+          <Text dimColor>  </Text>
+          <Button key="prev" plain dimColor hotkey="p" label="prev" onPress={() => step(-1)} />
+          <Text dimColor wrap="wrap">  · o OK · d discuss · y copy · x done · 1-5 fold · #T3 in a prompt</Text>
+        </Box>
+      </Box>
+    )
+
+    async function step(by: number) {
+      const order = [
+        ...(v.folded.includes('claude') ? [] : tree(mine('claude')).map(x => x.i.id)),
+        ...(v.folded.includes('user') ? [] : mine('user').map(i => i.id)),
+        ...(v.folded.includes('external') ? [] : mine('external').map(i => i.id)),
+        ...(v.folded.includes('done') ? [] : done.slice(0, 15).map(i => i.id)),
+      ]
+      if (!order.length) return
+      const at = v.selected ? order.indexOf(v.selected) : -1
+      const id = order[(at + by + order.length) % order.length] ?? null
+      await update($, view, x => ({ ...x, selected: id, discussing: null }))
+      void $.ui.focus({ requestId: PANE, key: `row:${id}` }).catch(() => undefined)
+    }
+  })
+}

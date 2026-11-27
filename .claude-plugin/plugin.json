@@ -1,0 +1,38 @@
+{
+  "name": "todo",
+  "version": "0.1.0",
+  "description": "A to-do sidebar the agent keeps in a per-chat file: its own tasks with success criteria, the person's approvals and actions, and external blockers (blocked in red)",
+  "author": {
+    "name": "Alex Ainscow",
+    "url": "https://github.com/aainscow"
+  },
+  "homepage": "https://github.com/aainscow/claude-todo-sidebar",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "dataDir": {
+      "type": "string",
+      "title": "Data folder",
+      "description": "Folder for the per-chat to-do files (one <session-id>.json each). The CLAUDE_TODO_DIR environment variable wins over it.",
+      "default": "~/.claude/todo"
+    },
+    "autoSubmit": {
+      "type": "boolean",
+      "title": "Tell Claude at once",
+      "description": "When you press OK, Done, Resolved or send a Discuss comment, start a turn so Claude acts on it (queued until Claude is idle).",
+      "default": true
+    },
+    "notify": {
+      "type": "boolean",
+      "title": "Notify on new approvals",
+      "description": "Raise a desktop notification when Claude asks for your OK.",
+      "default": true
+    },
+    "staleMinutes": {
+      "type": "number",
+      "title": "Stale after (minutes)",
+      "description": "A doing item not updated for this long is marked stale.",
+      "default": 30
+    }
+  }
+}

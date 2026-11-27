@@ -14,6 +14,7 @@ import {
   emptyDb,
   find,
   isBlocked,
+  isHeld,
   isOpen,
   line,
   markExternal,
@@ -50,7 +51,7 @@ The person sees a to-do sidebar beside this chat. It is kept in a per-chat file,
 - Custom sections: when a group of items fits none of these (follow-ups, ideas, things to tell someone), add a section with mcp__todo__update top-level sections [{id, title, description}] and put items in it by its id. Don't make a section for a single item.
 - Give every claude task concrete, checkable success criteria and refs to the designs, plans, PRs, trackers and files it rests on. Check each criterion with evidence as you verify it. A task is only done when every criterion passes; otherwise say what is left, or drop it with a reason.
 - Keep exactly one task "doing" while you work, with progress saying what you are on now; log notable steps with note.
-- When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red. Do not ask for approval only in chat: add the approval, then wait for it.
+- When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red; a task held only by waiting items (healthy, on their way) shows grey, so don't set its status to blocked. If a wait stalls, move it to external (or set it blocked) and the tasks behind it turn red. Do not ask for approval only in chat: add the approval, then wait for it.
 - The person answers in the pane (OK, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals; for Discuss, answer their comment and revise body if needed (which asks again).
 - Before ending a turn, make the list match reality: nothing stale in doing, blockers current. After a compaction or when unsure, call mcp__todo__list rather than trusting memory. The person refers to items as #T<n>.
 - The person's general preferences for how this list is used are kept in shared guidance that all of their chats read (below, when there is any), so every chat's list looks the same. When they tell you how they like the list used in general, not only in this chat, record it with mcp__todo__guidance (one short rule each; reword an existing rule rather than adding a near-duplicate) instead of saving it to memory, and tell them the rule's id. Sections every chat should have go there too.
@@ -641,6 +642,7 @@ export const register: Register = (on, options: PluginOptions) => {
     const STYLE = (i: Item): { mark: string; color?: string } => {
       if (!isOpen(i)) return i.status === 'done' ? { mark: '✓', color: 'success' } : { mark: '–', color: 'inactive' }
       if (i.section === 'external') return { mark: '⚠', color: 'error' }
+      if (isHeld(i, items)) return { mark: '◷', color: 'inactive' }
       if (isBlocked(i, items)) return { mark: '✖', color: 'error' }
       if (i.section === 'waiting') return { mark: '◷', color: 'suggestion' }
       if (i.section === 'user') {
@@ -786,8 +788,8 @@ export const register: Register = (on, options: PluginOptions) => {
             </Box>
           ))}
           {by.map(o => (
-            <Text key={`b:${i.id}:${o.id}`} color="error" wrap="wrap">
-              Blocked by {o.id} {o.title}{o.who ? ` (${o.who})` : o.section === 'user' ? ' (you)' : ''}
+            <Text key={`b:${i.id}:${o.id}`} color={isHeld(i, items) ? 'inactive' : 'error'} wrap="wrap">
+              {isHeld(i, items) ? 'Waits for' : 'Blocked by'} {o.id} {o.title}{o.who ? ` (${o.who})` : o.section === 'user' ? ' (you)' : ''}
             </Text>
           ))}
           {holds.map(o => (
@@ -844,7 +846,7 @@ export const register: Register = (on, options: PluginOptions) => {
             <Text dimColor wrap="truncate-end">{pad}     {i.progress}</Text>
           ) : null}
           {!picked && by.length ? (
-            <Text color="error" wrap="truncate-end">{pad}     waits on {by.map(o => `${o.id} ${o.title}`).join(', ')}</Text>
+            <Text color={isHeld(i, items) ? 'inactive' : 'error'} wrap="truncate-end">{pad}     waits on {by.map(o => `${o.id} ${o.title}`).join(', ')}</Text>
           ) : null}
           {picked ? detail(i) : null}
         </Box>

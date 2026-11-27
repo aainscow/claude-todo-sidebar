@@ -289,3 +289,33 @@ test('a file written before sections existed still loads', async ($, on) => {
   expect(listed).toContain('T2 [external/blocker waiting] old CI wait')
   expect(text(await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T2', section: 'waiting' }] }))).toContain('T2 [waiting/wait waiting]')
 })
+
+test('a task held only by waits is grey; an approval or a stalled wait makes it red', async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [
+      { section: 'waiting', title: 'CI run', who: 'Jenkins' },
+      { section: 'claude', title: 'Merge after CI', criteria: ['merged'], blockedBy: ['T1'] },
+      { section: 'user', kind: 'approval', title: 'OK the merge', body: 'merge it' },
+    ],
+  })
+  const color = async (re: RegExp) => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const c = (await ui.find({ type: 'Text', text: re }))?.props.color
+    await ui.unmount()
+    return c
+  }
+  expect(await color(/T2 Merge after CI/)).toBe('inactive')
+  const listed = text(await $.tool.call({ tool: 'mcp__todo__list' }))
+  expect(listed).toContain('waiting for T1')
+  expect(listed).toContain('0 blocked')
+
+  await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T2', addBlockedBy: ['T3'] }] })
+  expect(await color(/T2 Merge after CI/)).toBe('error')
+
+  await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T2', removeBlockedBy: ['T3'] }, { id: 'T1', status: 'blocked' }] })
+  expect(await color(/T2 Merge after CI/)).toBe('error')
+  expect(w.db().items[1].blockedBy).toEqual(['T1'])
+})

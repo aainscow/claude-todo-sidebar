@@ -116,10 +116,20 @@ export function openBlockers(item: Item, items: readonly Item[]): Item[] {
     .filter((b): b is Item => b !== undefined && isOpen(b))
 }
 
-/** Blocked, as the pane draws it in red: said so, or waiting on an open item. */
+function stopped(item: Item, items: readonly Item[]): boolean {
+  return isOpen(item) && (item.status === 'blocked' || openBlockers(item, items).length > 0)
+}
+
+/** Held up only by things on their way (open waiting items, none stalled): drawn grey. */
+export function isHeld(item: Item, items: readonly Item[]): boolean {
+  if (!isOpen(item) || item.section === 'external') return false
+  const by = openBlockers(item, items)
+  return by.length > 0 && by.every(b => b.section === 'waiting' && !stopped(b, items))
+}
+
+/** Blocked, as the pane draws it in red: said so, or waiting on an open item that is not just on its way. */
 export function isBlocked(item: Item, items: readonly Item[]): boolean {
-  if (!isOpen(item)) return false
-  return item.status === 'blocked' || openBlockers(item, items).length > 0
+  return stopped(item, items) && !isHeld(item, items)
 }
 
 export function blocks(item: Item, items: readonly Item[]): Item[] {
@@ -177,6 +187,7 @@ const statusWord = (i: Item, items: readonly Item[]): string => {
   if (i.section === 'user' && i.kind === 'approval' && isOpen(i)) {
     return i.decision === 'discuss' ? 'discussing' : 'awaiting OK'
   }
+  if (isHeld(i, items)) return `${i.status}, held by waits`
   if (isBlocked(i, items) && i.status !== 'blocked') return `${i.status}, blocked`
   return i.status
 }
@@ -187,7 +198,7 @@ export function line(i: Item, items: readonly Item[]): string {
   const parts = [`${i.id} [${i.section}/${i.kind} ${statusWord(i, items)}] ${i.title}`]
   if (c.total) parts.push(`criteria ${c.pass}/${c.total}${c.fail ? ` (${c.fail} fail)` : ''}`)
   const by = openBlockers(i, items)
-  if (by.length) parts.push(`blocked by ${by.map(b => b.id).join(',')}`)
+  if (by.length) parts.push(`${isHeld(i, items) ? 'waiting for' : 'blocked by'} ${by.map(b => b.id).join(',')}`)
   if (i.who) parts.push(`who: ${i.who}`)
   if (i.parent) parts.push(`under ${i.parent}`)
   if (i.progress && isOpen(i)) parts.push(`now: ${i.progress}`)
@@ -245,6 +256,7 @@ export function counts(db: Db) {
     external: open.filter(i => i.section === 'external').length,
     custom: open.filter(i => !BUILTIN.includes(i.section)).length,
     blocked: open.filter(i => isBlocked(i, db.items)).length,
+    held: open.filter(i => isHeld(i, db.items)).length,
     done: db.items.length - open.length,
   }
 }
@@ -259,6 +271,7 @@ export function overview(
     `To-do "${db.title}"${db.goal ? ` — goal: ${db.goal}` : ''}`,
     `${n.claude} claude (${n.doing} doing), ${n.user} waiting on the person, ${n.waiting} waiting for, ` +
       `${n.external} external blockers to chase, ${n.custom} in custom sections, ${n.blocked} blocked, ` +
+      `${n.held} held only by waits, ` +
       `${n.done} done/dropped` + (opts.path ? ` — file ${opts.path}` : ''),
   ]
   const customs = customSections(db, shared)

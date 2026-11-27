@@ -319,3 +319,57 @@ test('a task held only by waits is grey; an approval or a stalled wait makes it 
   expect(await color(/T2 Merge after CI/)).toBe('error')
   expect(w.db().items[1].blockedBy).toEqual(['T1'])
 })
+
+test('a Claude task cannot wait on nothing, and Claude is stopped once from leaving one', async ($, on) => {
+  const w = world(on)
+  on('classic.Stop', () => ({}))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'claude', title: 'Write the big refactor', criteria: ['done'] }] })
+
+  const refused = text(await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T1', status: 'waiting' }] }))
+  expect(refused).toContain('T1 not set waiting: it names nothing it waits for')
+  expect(w.db().items[0].status).toBe('todo')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /waits on nothing/ }))?.props.color).toBe('warning')
+  await ui.unmount()
+
+  const stop = await $.classic.Stop({ stop_hook_active: false })
+  expect(stop.block).toContain('T1 Write the big refactor')
+  expect((await $.classic.Stop({ stop_hook_active: true })).block).toBeUndefined()
+
+  const asked = text(await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [{ section: 'user', kind: 'approval', title: 'Spend ~3h on the refactor now?', body: '3 hours, touches 40 files', blocks: ['T1'] }],
+  }))
+  expect(asked).not.toContain('wait on nothing')
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+  expect(text(await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T1', status: 'waiting' }] }))).not.toContain('Error')
+})
+
+test('a task queued after another is grey, red when the chain reaches a person, and a cycle is red', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [
+      { section: 'claude', title: 'Step one', status: 'doing', criteria: ['a'] },
+      { section: 'claude', title: 'Step two', criteria: ['b'], blockedBy: ['T1'] },
+      { section: 'claude', title: 'Loop A', criteria: ['c'], blockedBy: ['T4'] },
+      { section: 'claude', title: 'Loop B', criteria: ['d'], blockedBy: ['T3'] },
+    ],
+  })
+  const color = async (re: RegExp) => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const c = (await ui.find({ type: 'Text', text: re }))?.props.color
+    await ui.unmount()
+    return c
+  }
+  expect(await color(/T2 Step two/)).toBe('inactive')
+  expect(await color(/T3 Loop A/)).toBe('error')
+  expect(await color(/T4 Loop B/)).toBe('error')
+
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'user', kind: 'approval', title: 'OK step one', body: 'x', blocks: ['T1'] }] })
+  expect(await color(/T1 Step one/)).toBe('error')
+  expect(await color(/T2 Step two/)).toBe('error')
+})

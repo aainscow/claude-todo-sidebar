@@ -120,16 +120,47 @@ function stopped(item: Item, items: readonly Item[]): boolean {
   return isOpen(item) && (item.status === 'blocked' || openBlockers(item, items).length > 0)
 }
 
-/** Held up only by things on their way (open waiting items, none stalled): drawn grey. */
-export function isHeld(item: Item, items: readonly Item[]): boolean {
-  if (!isOpen(item) || item.section === 'external') return false
-  const by = openBlockers(item, items)
-  return by.length > 0 && by.every(b => b.section === 'waiting' && !stopped(b, items))
+// A blocker that needs nobody: a wait on its way, or a Claude task that is not
+// itself red. A cycle of tasks waiting on each other is red.
+function onItsWay(b: Item, items: readonly Item[], seen: ReadonlySet<string>): boolean {
+  if (b.section === 'waiting') return !stopped(b, items)
+  if (b.section === 'claude') return !red(b, items, seen)
+  return false
 }
 
-/** Blocked, as the pane draws it in red: said so, or waiting on an open item that is not just on its way. */
+function held(item: Item, items: readonly Item[], seen: ReadonlySet<string>): boolean {
+  if (!isOpen(item) || item.section === 'external' || seen.has(item.id)) return false
+  const by = openBlockers(item, items)
+  const next = new Set(seen).add(item.id)
+  return by.length > 0 && by.every(b => onItsWay(b, items, next))
+}
+
+function red(item: Item, items: readonly Item[], seen: ReadonlySet<string>): boolean {
+  return stopped(item, items) && !held(item, items, seen)
+}
+
+/** Held up only by things on their way (healthy waits, or Claude tasks it comes after): drawn grey. */
+export function isHeld(item: Item, items: readonly Item[]): boolean {
+  return held(item, items, new Set())
+}
+
+/** Blocked, as the pane draws it in red: said so, or waiting on something a person has to act on. */
 export function isBlocked(item: Item, items: readonly Item[]): boolean {
-  return stopped(item, items) && !isHeld(item, items)
+  return red(item, items, new Set())
+}
+
+/**
+ * Claude tasks that name nothing they wait for: open, nothing open in blockedBy,
+ * no open subtasks. With `andDoing`, the doing ones too (what is left
+ * unexplained when Claude stops).
+ */
+export function waitingOnNothing(items: readonly Item[], andDoing = false): Item[] {
+  return items.filter(
+    i =>
+      isOpen(i) && i.section === 'claude' && (andDoing || i.status !== 'doing') &&
+      openBlockers(i, items).length === 0 &&
+      !items.some(k => k.parent === i.id && isOpen(k)),
+  )
 }
 
 export function blocks(item: Item, items: readonly Item[]): Item[] {
@@ -257,6 +288,7 @@ export function counts(db: Db) {
     custom: open.filter(i => !BUILTIN.includes(i.section)).length,
     blocked: open.filter(i => isBlocked(i, db.items)).length,
     held: open.filter(i => isHeld(i, db.items)).length,
+    idle: waitingOnNothing(db.items).length,
     done: db.items.length - open.length,
   }
 }
@@ -343,6 +375,13 @@ export function addItems(src: Db, inputs: readonly Input[], now: string, shared:
     if (refs.length) item.refs = refs
     const by = ids(input.blockedBy)
     if (by?.length) item.blockedBy = by
+    if (section === 'claude' && (item.status === 'waiting' || item.status === 'blocked') && !item.blockedBy?.length) {
+      out.warnings.push(
+        `${item.id} added as todo, not ${item.status}: a task that waits must name what it waits for in blockedBy ` +
+          `(the task it comes after, a wait, an external blocker, or an approval if it is too long to do now)`,
+      )
+      item.status = 'todo'
+    }
     stamp(item, now, 'claude', 'added')
     pending.push({ item, blocks: ids(input.blocks) ?? [] })
     db.items.push(item)
@@ -539,7 +578,13 @@ export function updateItems(
       const c = criteriaCount(i)
       const unmet = (i.criteria ?? []).map((cr, n) => ({ cr, n: n + 1 })).filter(x => x.cr.state !== 'pass')
       const note = str(input.note)
-      if (status === 'done' && i.section === 'claude' && unmet.length && input.force !== true) {
+      if ((status === 'waiting' || status === 'blocked') && i.section === 'claude' && openBlockers(i, db.items).length === 0) {
+        out.errors.push(
+          `${id} not set ${status}: it names nothing it waits for. Put the item it waits on in blockedBy: the task ` +
+            `it comes after, a waiting item, an external blocker, or, if it is too long or too big to do now, a user ` +
+            `approval asking the person whether to spend that time. Otherwise do it now, or drop it with a reason.`,
+        )
+      } else if (status === 'done' && i.section === 'claude' && unmet.length && input.force !== true) {
         out.errors.push(
           `${id} not marked done: criteria ${unmet.map(x => `${x.n} (${x.cr.text})`).join(', ')} not pass. ` +
             `Check them with evidence first, or pass force: true with a note saying why it is done anyway.`,

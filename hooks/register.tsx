@@ -15,6 +15,7 @@ import {
   find,
   isBlocked,
   isHeld,
+  waitingOnNothing,
   isOpen,
   line,
   markExternal,
@@ -50,6 +51,7 @@ The person sees a to-do sidebar beside this chat. It is kept in a per-chat file,
 - Sections: "claude" for your own work. "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), with the exact text or action in body and why; kind "action" for things only they can do. "waiting" for what you are waiting for that should arrive by itself (a CI or test run, a build, a review in progress, a background job), with who or what it is. "external" only for a blocker a human has to chase up (a VPN or system down, missing permissions or access, a run or reviewer that has stalled), with who naming the person or system; move a wait there once it stalls.
 - Custom sections: when a group of items fits none of these (follow-ups, ideas, things to tell someone), add a section with mcp__todo__update top-level sections [{id, title, description}] and put items in it by its id. Don't make a section for a single item.
 - Give every claude task concrete, checkable success criteria and refs to the designs, plans, PRs, trackers and files it rests on. Check each criterion with evidence as you verify it. A task is only done when every criterion passes; otherwise say what is left, or drop it with a reason.
+- Never leave a claude task you are not working on waiting on nothing: the person should never have to tell you to go and do something you put aside. "It would take too long" or "later" is not a reason by itself: if you think a task is too long or too big to do now, add a user approval asking whether to spend that time and put it in the task's blockedBy. Queue plan steps by putting the step before in blockedBy (queued and waiting tasks show grey). Tasks that wait on nothing are flagged to the person, and you are stopped once from ending a turn while any are open: do them, give each what it waits on, or drop it with a reason.
 - Keep exactly one task "doing" while you work, with progress saying what you are on now; log notable steps with note.
 - When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red; a task held only by waiting items (healthy, on their way) shows grey, so don't set its status to blocked. If a wait stalls, move it to external (or set it blocked) and the tasks behind it turn red. Do not ask for approval only in chat: add the approval, then wait for it.
 - The person answers in the pane (OK, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals; for Discuss, answer their comment and revise body if needed (which asks again).
@@ -143,7 +145,8 @@ const TOOLS = [
       'status: todo, doing, waiting, blocked, done, dropped. progress: what you are on now. note: appended ' +
       'to the log. Criteria: addCriteria, criteria (replaces all), check [{n (1-based), state pass|fail|todo, ' +
       'evidence}]. A claude task cannot be marked done while any criterion is not pass, unless force: true ' +
-      'with a note saying why. blockedBy (replaces), addBlockedBy, removeBlockedBy; refs (replaces), addRefs. ' +
+      'with a note saying why. A claude task can only be waiting or blocked while blockedBy names an open item. ' +
+      'blockedBy (replaces), addBlockedBy, removeBlockedBy; refs (replaces), addRefs. ' +
       'Changing an approval body asks for the OK again. remove: true deletes an item made by mistake ' +
       '(otherwise prefer dropped); section moves an item. Top-level title and goal name the list and the ' +
       'chat\'s goal; top-level sections [{id, title, description, remove}] adds, renames or removes custom ' +
@@ -236,6 +239,25 @@ const TOOLS = [
 ] as const
 
 type Input = Record<string, unknown>
+
+function idleNote(db: Db): string[] {
+  if (db.items.some(i => isOpen(i) && i.section === 'claude' && i.status === 'doing')) return []
+  const idle = waitingOnNothing(db.items)
+  return idle.length
+    ? [`Warning: ${idle.map(i => i.id).join(', ')} wait on nothing: start one (doing), give each what it waits on in blockedBy (the step before, a wait, a blocker, or an approval if it is too long), or drop it.`]
+    : []
+}
+
+export function stopText(left: readonly Item[]): string {
+  return (
+    'Before you stop: these to-do tasks are open but wait on nothing, so the person would have to tell you to do them:\n' +
+    left.map(i => `- ${i.id} ${i.title} (${i.status})`).join('\n') +
+    '\nFor each one: do it now; or put what it waits for in its blockedBy (the task it comes after, a waiting item, ' +
+    'an external blocker, or, if it is too long or too big to do now, a user approval asking the person whether to ' +
+    'spend that time); or mark it done or dropped with a note. Then finish.'
+  )
+}
+
 const objs = (v: unknown): Input[] =>
   Array.isArray(v) ? (v.filter(x => x && typeof x === 'object') as Input[]) : []
 
@@ -524,6 +546,7 @@ export const register: Register = (on, options: PluginOptions) => {
           added.length ? `Added: ${added.map(i => i.id).join(', ')}` : 'Nothing added.',
           ...out.errors.map(x => `Error: ${x}`),
           ...out.warnings.map(x => `Warning: ${x}`),
+          ...idleNote(db),
           '',
           overview(db, { shared: sharedNow }),
         ].join('\n'),
@@ -552,6 +575,7 @@ export const register: Register = (on, options: PluginOptions) => {
           ...(lines.length ? ['Updated:', ...lines.map(i => '  ' + line(i, db.items))] : out.errors.length ? [] : ['No items changed.']),
           ...out.errors.map(x => `Error: ${x}`),
           ...out.warnings.map(x => `Warning: ${x}`),
+          ...idleNote(db),
           `Open: ${db.items.filter(isOpen).length} items; ${counts(db).blocked} blocked.`,
         ].join('\n'),
     }
@@ -571,6 +595,17 @@ export const register: Register = (on, options: PluginOptions) => {
         `File: ${await guidePath($)}`,
       ].join('\n'),
     }
+  })
+
+  // Ending a turn with Claude tasks that wait on nothing is stopped once, so
+  // work put aside always says what it waits for.
+  on('classic.Stop', async ($, e, next) => {
+    const r = await next(e)
+    if (e.stop_hook_active || r.block) return r
+    const db = await load($).catch(() => null)
+    const left = db ? waitingOnNothing(db.items, true) : []
+    if (!left.length) return r
+    return { ...r, block: stopText(left) }
   })
 
   // Pane changes Claude has not heard of, and any #T3 the prompt names, ride
@@ -639,11 +674,16 @@ export const register: Register = (on, options: PluginOptions) => {
       await savePrefs($)
     }
 
+    // Shown only while Claude is on nothing, when it matters.
+    const idle = new Set(
+      items.some(i => isOpen(i) && i.section === 'claude' && i.status === 'doing') ? [] : waitingOnNothing(items).map(i => i.id),
+    )
     const STYLE = (i: Item): { mark: string; color?: string } => {
       if (!isOpen(i)) return i.status === 'done' ? { mark: '✓', color: 'success' } : { mark: '–', color: 'inactive' }
       if (i.section === 'external') return { mark: '⚠', color: 'error' }
       if (isHeld(i, items)) return { mark: '◷', color: 'inactive' }
       if (isBlocked(i, items)) return { mark: '✖', color: 'error' }
+      if (idle.has(i.id)) return { mark: '?', color: 'warning' }
       if (i.section === 'waiting') return { mark: '◷', color: 'suggestion' }
       if (i.section === 'user') {
         if (i.kind === 'approval') return i.decision === 'discuss' ? { mark: '…', color: 'suggestion' } : { mark: '?', color: 'warning' }
@@ -662,6 +702,7 @@ export const register: Register = (on, options: PluginOptions) => {
         {n?.waiting ? <Text color="suggestion">◷ {n.waiting} waiting  </Text> : ''}
         {n?.external ? <Text color="error">⚠ {n.external} to chase  </Text> : ''}
         {n && n.blocked - n.external > 0 ? <Text color="error">✖ {n.blocked - n.external} blocked  </Text> : ''}
+        {n && !n.doing && n.idle ? <Text color="warning">? {n.idle} wait on nothing  </Text> : ''}
         {n ? <Text dimColor>✓ {n.done}</Text> : ''}
       </Text>
     )
@@ -841,6 +882,7 @@ export const register: Register = (on, options: PluginOptions) => {
             <Text color={st.color} bold={picked}>{pad}{picked ? '▾' : ' '}{st.mark} {i.id} {i.title}</Text>
             {c.total ? <Text color={c.fail ? 'error' : c.pass === c.total ? 'success' : 'subtle'}> {c.pass}/{c.total}</Text> : ''}
             {stale ? <Text color="warning"> stale {ago(i.updated, nowMs)}</Text> : ''}
+            {idle.has(i.id) ? <Text color="warning"> waits on nothing</Text> : ''}
           </Button>
           {!picked && isOpen(i) && i.progress && i.status === 'doing' ? (
             <Text dimColor wrap="truncate-end">{pad}     {i.progress}</Text>

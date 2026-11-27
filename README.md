@@ -11,7 +11,9 @@ A chat can add **custom sections** of its own (follow-ups, ideas, review drafts)
 
 **Shared guidance**: your general preferences for how the list is used are kept in the plugin's own shared file, not in Claude's memory. Every chat on the machine reads it with its instructions, so all your lists look and work the same. When you tell a chat how you like the list used, it records a rule (`G1`, `G2`, ...) with the `guidance` tool. The rules show in a foldable section at the bottom of the pane, and `todo.py guidance` shows or edits them from a shell.
 
-Anything blocked is drawn in red, and so is the "waits on ..." line under it. A task can't be marked done while any of its criteria hasn't passed, unless Claude forces it with a note saying why. A `doing` task that hasn't been updated for 30 minutes is marked *stale*.
+Anything blocked on something a person must act on (an approval, an action, an external blocker) is drawn in red, and so is the "waits on ..." line under it. A task held only by things on their way (a Waiting-for item, or the Claude task it is queued after) is grey.
+
+No Claude task may wait on nothing. One that Claude isn't working on must name what it waits for in `blockedBy`: the step before it, a wait, a blocker, or, when Claude thinks it is too long or too big to do now, an approval asking you whether to spend that time. Such tasks are flagged in amber ("waits on nothing"), Claude can't mark one waiting or blocked, and Claude is stopped once from ending a turn while any are open. So you never have to tell it to go and do something it put aside. A task can't be marked done while any of its criteria hasn't passed, unless Claude forces it with a note saying why. A `doing` task that hasn't been updated for 30 minutes is marked *stale*.
 
 ## Install
 

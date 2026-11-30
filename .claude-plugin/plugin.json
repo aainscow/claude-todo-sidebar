@@ -1,7 +1,7 @@
 {
   "name": "todo",
-  "version": "0.2.0",
-  "description": "A to-do sidebar the agent keeps in a per-chat file: its own tasks with success criteria, the person's approvals and actions, what it waits for, blockers to chase up (in red), custom sections and guidance shared by all chats",
+  "version": "0.3.0",
+  "description": "A to-do sidebar the agent keeps in a per-chat file: its own tasks with success criteria, the person's approvals, choices and actions, what it waits for, blockers to chase up (in red), custom sections and guidance shared by all chats",
   "author": {
     "name": "Alex Ainscow",
     "url": "https://github.com/aainscow"

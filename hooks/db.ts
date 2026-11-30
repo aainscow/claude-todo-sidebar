@@ -18,7 +18,9 @@ export const BUILTIN_TITLE: Record<string, string> = {
   waiting: 'Waiting for',
   external: 'External blockers',
 }
-export const KINDS: readonly Kind[] = ['task', 'approval', 'action', 'wait', 'blocker', 'note']
+export const KINDS: readonly Kind[] = ['task', 'approval', 'choice', 'action', 'wait', 'blocker', 'note']
+export const MAX_OPTIONS = 4
+export const MAX_OPTION_LEN = 16
 export const STATUSES: readonly Status[] = ['todo', 'doing', 'waiting', 'blocked', 'done', 'dropped']
 export const CHECKS: readonly CheckState[] = ['todo', 'pass', 'fail']
 const LOG_KEEP = 40
@@ -38,6 +40,37 @@ const strs = (v: unknown): string[] | undefined =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined
 const ids = (v: unknown): string[] | undefined =>
   strs(v)?.map(id => id.trim().replace(/^#/, '').toUpperCase())
+
+/** An item the person answers with a button: OK, or one of a choice's options. */
+export const asks = (i: Item) => i.section === 'user' && (i.kind === 'approval' || i.kind === 'choice')
+
+/** Checks a choice's options; few and short, so they fit on buttons. */
+export function optionsOf(v: unknown): { list?: string[]; error?: string } {
+  if (v === undefined) return {}
+  if (!Array.isArray(v) || v.some(x => typeof x !== 'string')) return { error: 'options must be a list of short labels' }
+  const list = (v as string[]).map(x => x.trim())
+  if (list.some(x => x === '')) return { error: 'an option is empty' }
+  if (list.length < 2) return { error: 'a choice needs at least 2 options' }
+  if (list.length > MAX_OPTIONS) {
+    return {
+      error: `${list.length} options: at most ${MAX_OPTIONS}, and fewer is better. Offer only the real alternatives, ` +
+        'or split separate questions into separate items',
+    }
+  }
+  const long = list.filter(x => x.length > MAX_OPTION_LEN)
+  if (long.length) {
+    return {
+      error: `option ${long.map(x => JSON.stringify(x)).join(', ')} longer than ${MAX_OPTION_LEN} characters: ` +
+        'keep the button short (A / B / C works) and say what each means in body',
+    }
+  }
+  const seen = new Set<string>()
+  for (const x of list) {
+    if (seen.has(x.toLowerCase())) return { error: `option ${JSON.stringify(x)} given twice` }
+    seen.add(x.toLowerCase())
+  }
+  return { list }
+}
 
 /** The custom sections a chat draws: those every chat shares first, then its own. */
 export function customSections(db: Db, shared: readonly SectionDef[] = []): SectionDef[] {
@@ -215,8 +248,8 @@ function shortUrl(url: string): string {
 }
 
 const statusWord = (i: Item, items: readonly Item[]): string => {
-  if (i.section === 'user' && i.kind === 'approval' && isOpen(i)) {
-    return i.decision === 'discuss' ? 'discussing' : 'awaiting OK'
+  if (asks(i) && isOpen(i)) {
+    return i.decision === 'discuss' ? 'discussing' : i.kind === 'choice' ? 'awaiting a choice' : 'awaiting OK'
   }
   if (isHeld(i, items)) return `${i.status}, held by waits`
   if (isBlocked(i, items) && i.status !== 'blocked') return `${i.status}, blocked`
@@ -228,6 +261,8 @@ export function line(i: Item, items: readonly Item[]): string {
   const c = criteriaCount(i)
   const parts = [`${i.id} [${i.section}/${i.kind} ${statusWord(i, items)}] ${i.title}`]
   if (c.total) parts.push(`criteria ${c.pass}/${c.total}${c.fail ? ` (${c.fail} fail)` : ''}`)
+  if (i.choice) parts.push(`chose "${i.choice}"`)
+  else if (i.options?.length && isOpen(i)) parts.push(`options: ${i.options.join(' | ')}`)
   const by = openBlockers(i, items)
   if (by.length) parts.push(`${isHeld(i, items) ? 'waiting for' : 'blocked by'} ${by.map(b => b.id).join(',')}`)
   if (i.who) parts.push(`who: ${i.who}`)
@@ -242,9 +277,10 @@ const MARK: Record<CheckState, string> = { pass: '[x]', fail: '[FAIL]', todo: '[
 export function describe(i: Item, items: readonly Item[]): string {
   const out = [line(i, items)]
   if (i.detail) out.push(`detail: ${i.detail}`)
-  if (i.body) out.push(`body (what is being approved):\n${i.body}`)
+  if (i.body) out.push(`body (${i.kind === 'choice' ? 'the question and what each option means' : 'what is being approved'}):\n${i.body}`)
+  if (i.options?.length) out.push(`options (buttons): ${i.options.join(' | ')}`)
   if (i.why) out.push(`why: ${i.why}`)
-  if (i.decision) out.push(`decision: ${i.decision}`)
+  if (i.decision) out.push(`decision: ${i.decision}${i.choice ? ` "${i.choice}"` : ''}`)
   if (i.criteria?.length) {
     out.push('criteria:')
     i.criteria.forEach((c, n) =>
@@ -281,7 +317,7 @@ export function counts(db: Db) {
   return {
     doing: open.filter(i => i.section === 'claude' && i.status === 'doing').length,
     claude: open.filter(i => i.section === 'claude').length,
-    user: open.filter(i => i.section === 'user' && !(i.kind === 'approval' && i.decision === 'discuss')).length,
+    user: open.filter(i => i.section === 'user' && i.decision !== 'discuss').length,
     discussing: open.filter(i => i.section === 'user' && i.decision === 'discuss').length,
     waiting: open.filter(i => i.section === 'waiting').length,
     external: open.filter(i => i.section === 'external').length,
@@ -354,10 +390,22 @@ export function addItems(src: Db, inputs: readonly Input[], now: string, shared:
       )
       continue
     }
+    const opts = optionsOf(input.options)
+    let kind = oneOf(KINDS, input.kind) ?? kindFor(section)
+    if (opts.list && kind === 'approval') kind = 'choice'
+    const wrong =
+      opts.error ??
+      (opts.list && section !== 'user' ? 'options are for a choice in the user section' : undefined) ??
+      (opts.list && kind !== 'choice' ? `options are for kind choice, not ${kind}` : undefined) ??
+      (kind === 'choice' && !opts.list ? `a choice needs options: 2 to ${MAX_OPTIONS} short labels` : undefined)
+    if (wrong) {
+      out.errors.push(`item ${JSON.stringify(title)} not added: ${wrong}`)
+      continue
+    }
     const item: Item = {
       id: `T${db.nextId++}`,
       section,
-      kind: oneOf(KINDS, input.kind) ?? kindFor(section),
+      kind,
       title,
       status: oneOf(STATUSES, input.status) ?? statusFor(section),
       created: now,
@@ -367,6 +415,7 @@ export function addItems(src: Db, inputs: readonly Input[], now: string, shared:
       const v = str(input[f])
       if (v) item[f] = v
     }
+    if (opts.list) item.options = opts.list
     const parent = ids([input.parent])?.[0]
     if (parent) item.parent = parent
     const crit = criteriaOf(input.criteria)
@@ -415,6 +464,12 @@ function lint(i: Item, items: readonly Item[]): string[] {
   if (i.section === 'user' && i.kind === 'approval' && !i.body) {
     w.push(`${i.id} is an approval with no body: put the exact text or action being approved in body`)
   }
+  if (i.kind === 'choice' && !i.body) {
+    w.push(`${i.id} is a choice with no body: put the question and what each option means in body`)
+  }
+  if (i.kind === 'choice' && !i.options?.length) {
+    w.push(`${i.id} is a choice with no options: give it 2 to ${MAX_OPTIONS} short labels in options`)
+  }
   if (i.section === 'external' && !i.who) w.push(`${i.id}: set who (the person who can chase it up, or the system that is down)`)
   if (i.section === 'claude' && i.status === 'doing') {
     const by = openBlockers(i, items)
@@ -423,6 +478,15 @@ function lint(i: Item, items: readonly Item[]): string[] {
     if (others.length) w.push(`also doing: ${others.map(o => o.id).join(', ')} (keep one doing at a time)`)
   }
   return w
+}
+
+// An answered approval or choice that changed is put to the person again.
+function askAgain(i: Item, notes: string[], what: string) {
+  if (!i.decision) return
+  delete i.decision
+  delete i.choice
+  if (!isOpen(i)) i.status = 'todo'
+  notes.push(`${what}; asks again`)
 }
 
 function finish(src: Db, out: Outcome, now: string): Outcome {
@@ -515,11 +579,7 @@ export function updateItems(
     const body = str(input.body)
     if (body !== undefined && body !== i.body) {
       i.body = body || undefined
-      if (i.kind === 'approval' && i.decision) {
-        delete i.decision
-        if (!isOpen(i)) i.status = 'todo'
-        notes.push('revised; asks for the OK again')
-      }
+      if (asks(i)) askAgain(i, notes, 'revised')
     }
     if (input.section !== undefined) {
       const section = sectionOf(db, input.section, shared)
@@ -533,6 +593,22 @@ export function updateItems(
     }
     const kind = oneOf(KINDS, input.kind)
     if (kind) i.kind = kind
+    if (input.options !== undefined) {
+      const opts = optionsOf(input.options)
+      const wrong = opts.error ?? (i.section !== 'user' ? 'options are for a choice in the user section' : undefined)
+      if (wrong) {
+        out.errors.push(`${id}: options not changed: ${wrong}`)
+      } else if (JSON.stringify(opts.list) !== JSON.stringify(i.options)) {
+        i.options = opts.list
+        i.kind = 'choice'
+        notes.push(`options: ${opts.list?.join(' | ')}`)
+        askAgain(i, notes, 'options changed')
+      }
+    }
+    if (i.kind !== 'choice') {
+      delete i.options
+      delete i.choice
+    }
     if (input.parent !== undefined) {
       const p = ids([input.parent])?.[0]
       if (p) i.parent = p
@@ -597,7 +673,10 @@ export function updateItems(
           out.warnings.push(`${id} done with no success criteria`)
         }
         if (status === 'done' && unmet.length) notes.push(`done with ${unmet.length} criteria unmet (forced)`)
-        if (i.kind === 'approval' && status === 'todo') delete i.decision
+        if (asks(i) && status === 'todo') {
+          delete i.decision
+          delete i.choice
+        }
       }
     }
     if (i.status !== before) notes.push(`${before} -> ${i.status}`)
@@ -614,7 +693,7 @@ export function updateItems(
   return finish(src, out, now)
 }
 
-export type UserAct = 'approve' | 'discuss' | 'done' | 'resolve' | 'reopen'
+export type UserAct = 'approve' | 'choose' | 'discuss' | 'done' | 'resolve' | 'reopen'
 
 /** What the person did in the pane, recorded for Claude to hear of. */
 export function userAct(src: Db, id: string, act: UserAct, now: string, text = ''): Db {
@@ -626,8 +705,14 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
     i.decision = 'approved'
     i.status = 'done'
     note = 'approved (OK)'
+  } else if (act === 'choose') {
+    if (!i.options?.includes(text)) return src
+    i.decision = 'chosen'
+    i.choice = text
+    i.status = 'done'
+    note = `chose "${text}"`
   } else if (act === 'discuss') {
-    if (i.kind === 'approval' && isOpen(i)) i.decision = 'discuss'
+    if (asks(i) && isOpen(i)) i.decision = 'discuss'
     note = `wants to discuss: ${text}`
   } else if (act === 'done') {
     i.status = 'done'
@@ -638,6 +723,7 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
   } else {
     i.status = statusFor(i.section)
     delete i.decision
+    delete i.choice
     note = 'reopened it'
   }
   stamp(i, now, 'user', note)

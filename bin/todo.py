@@ -10,6 +10,7 @@ seconds of a change, and Claude hears of every status change made here.
   todo.py [-s SESSION] set T9 status=done note="CI passed" [--wake]
   todo.py [-s SESSION] add waiting "CI on PR 74028" who=Jenkins [--wake]
   todo.py [-s SESSION] add external "VPN down" who="IT helpdesk"
+  todo.py [-s SESSION] add user "Which fix?" options=A,B body="A: revert. B: patch."
   todo.py guidance                      the guidance every chat follows
   todo.py guidance add "Name the person on anything that waits on a human."
   todo.py guidance rm G2
@@ -27,6 +28,8 @@ import tempfile
 
 FIELDS = {"status", "title", "detail", "progress", "who", "body", "why"}
 STATUSES = {"todo", "doing", "waiting", "blocked", "done", "dropped"}
+MAX_OPTIONS = 4
+MAX_OPTION_LEN = 16
 
 
 BUILTIN = ["claude", "user", "waiting", "external"]
@@ -130,7 +133,23 @@ def line(i):
     c = f" {sum(x.get('state') == 'pass' for x in crit)}/{len(crit)}" if crit else ""
     who = f" ({i['who']})" if i.get("who") else ""
     by = f" waits on {','.join(i['blockedBy'])}" if i.get("blockedBy") else ""
-    return f"{i['id']:>4} {i['section']:<8} {i['status']:<8} {i['title']}{who}{c}{by}"
+    pick = f' chose "{i["choice"]}"' if i.get("choice") else (f" [{' | '.join(i['options'])}]" if i.get("options") else "")
+    return f"{i['id']:>4} {i['section']:<8} {i['status']:<8} {i['title']}{who}{c}{pick}{by}"
+
+
+def options_of(text):
+    """A choice's buttons, as the plugin checks them: 2 to 4 short labels."""
+    opts = [o.strip() for o in text.split(",")]
+    if any(not o for o in opts) or len(opts) < 2:
+        sys.exit("options: 2 or more comma-separated labels")
+    if len(opts) > MAX_OPTIONS:
+        sys.exit(f"options: at most {MAX_OPTIONS}, and fewer is better")
+    long = [o for o in opts if len(o) > MAX_OPTION_LEN]
+    if long:
+        sys.exit(f"options longer than {MAX_OPTION_LEN} characters: {long}; say what each means in body")
+    if len({o.lower() for o in opts}) != len(opts):
+        sys.exit("options: each label once")
+    return opts
 
 
 def stamp(i, text):
@@ -145,8 +164,8 @@ def parse_pairs(pairs):
         if "=" not in p:
             sys.exit(f"expected key=value, got {p!r}")
         k, v = p.split("=", 1)
-        if k not in FIELDS | {"note"}:
-            sys.exit(f"unknown field {k!r}; one of {sorted(FIELDS | {'note'})}")
+        if k not in FIELDS | {"note", "options"}:
+            sys.exit(f"unknown field {k!r}; one of {sorted(FIELDS | {'note', 'options'})}")
         if k == "status" and v not in STATUSES:
             sys.exit(f"status must be one of {sorted(STATUSES)}")
         out[k] = v
@@ -210,6 +229,8 @@ def main():
             if not match:
                 sys.exit(f"no item {want}")
             i = match[0]
+            if "options" in pairs:
+                sys.exit("change a choice's options from the chat (mcp__todo__update), so the person is asked again")
             old = i.get("status")
             i.update(pairs)
             what = f"{old} -> {i['status']}" if i.get("status") != old else "updated"
@@ -218,8 +239,14 @@ def main():
             valid = BUILTIN + [s["id"] for s in db.get("sections", []) + load_guidance().get("sections", [])]
             if a.section not in valid:
                 sys.exit(f"no section {a.section!r}; one of {', '.join(valid)}")
+            kind = KIND.get(a.section, "note")
+            if "options" in pairs:
+                if a.section != "user":
+                    sys.exit("options are for a choice in the user section")
+                pairs["options"] = options_of(pairs["options"])
+                kind = "choice"
             n = int(db.get("nextId", 1))
-            i = {"id": f"T{n}", "section": a.section, "kind": KIND.get(a.section, "note"),
+            i = {"id": f"T{n}", "section": a.section, "kind": kind,
                  "title": a.title, "status": STATUS.get(a.section, "todo"),
                  "created": now(), "updated": now(), **pairs}
             db["nextId"] = n + 1

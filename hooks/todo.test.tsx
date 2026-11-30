@@ -373,3 +373,70 @@ test('a task queued after another is grey, red when the chain reaches a person, 
   expect(await color(/T1 Step one/)).toBe('error')
   expect(await color(/T2 Step two/)).toBe('error')
 })
+
+test('a choice shows a few short options as buttons, and the pick reaches Claude', async ($, on) => {
+  const w = world(on)
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  expect(await protocol($)).toContain('Fewer options are better')
+  expect(await protocol($)).toContain('one question per item')
+
+  const add = async (item: Record<string, unknown>) => text(await $.tool.call({ tool: 'mcp__todo__add', items: [item] }))
+  expect(await add({ section: 'user', title: 'Pick', options: ['A', 'B', 'C', 'D', 'E'] })).toContain('at most 4, and fewer is better')
+  expect(await add({ section: 'user', title: 'Pick', options: ['Rebase onto main and force-push', 'Merge'] })).toContain('longer than 16 characters')
+  expect(await add({ section: 'user', title: 'Pick', options: ['A'] })).toContain('at least 2 options')
+  expect(await add({ section: 'claude', title: 'Pick', options: ['A', 'B'] })).toContain('options are for a choice in the user section')
+  expect(await add({ section: 'user', kind: 'choice', title: 'Pick' })).toContain('a choice needs options')
+
+  await add({ section: 'claude', title: 'Fix the flake', criteria: ['fixed'] })
+  const added = await add({
+    section: 'user',
+    title: 'Which fix for the flake?',
+    body: 'A: revert 1234. B: raise the timeout. C: skip the test.',
+    options: ['A', 'B', 'C'],
+    blocks: ['T1'],
+  })
+  expect(added).toContain('Added: T2')
+  expect(added).toContain('awaiting a choice] Which fix for the flake? — options: A | B | C')
+  expect([w.db().items[1].kind, w.db().items[1].options]).toEqual(['choice', ['A', 'B', 'C']])
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /T1 Fix the flake/ }))?.props.color).toBe('error')
+  await ui.press({ key: 'row:T2' })
+  expect((await ui.find({ type: 'Text', text: /Choose:/ }))?.text).toContain('Choose:')
+  expect(await ui.find({ key: 'ok:T2' })).toBeUndefined()
+  expect((await ui.find({ key: 'opt:T2:2' }))?.props.hotkey).toBe('c')
+  expect((await ui.find({ key: 'compact' }))?.props.hotkey).toBeUndefined()
+  await ui.press({ key: 'opt:T2:1' })
+  await ui.unmount()
+  expect([w.db().items[1].status, w.db().items[1].decision, w.db().items[1].choice]).toEqual(['done', 'chosen', 'B'])
+
+  await w.clock.advance(2000)
+  const told = w.prompts[0]?.text ?? ''
+  expect(told).toContain('#T2 Which fix for the flake?: the person chose "B"')
+  expect(told).toContain('T1 no longer blocked')
+
+  const got = text(await $.tool.call({ tool: 'mcp__todo__get', ids: ['T2'] }))
+  expect(got).toContain('decision: chosen "B"')
+  expect(got).toContain('options (buttons): A | B | C')
+
+  await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T2', options: ['A', 'B'] }] })
+  expect([w.db().items[1].status, w.db().items[1].choice]).toEqual(['todo', undefined])
+  expect(text(await $.tool.call({ tool: 'mcp__todo__get', ids: ['T2'] }))).toContain('options changed; asks again')
+})
+
+test('option hotkeys leave next, prev, discuss and copy alone', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [{ section: 'user', title: 'Rebase now?', body: 'Rebase PR 9 on main', options: ['Yes', 'No', 'Not now'] }],
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'row:T1' })
+  const keys = await Promise.all([0, 1, 2].map(async k => (await ui.find({ key: `opt:T1:${k}` }))?.props.hotkey))
+  expect(keys).toEqual(['e', 'o', 't'])
+  expect((await ui.find({ key: 'next' }))?.props.hotkey).toBe('n')
+  expect((await ui.find({ key: 'disc:T1' }))?.props.hotkey).toBe('d')
+  await ui.unmount()
+})

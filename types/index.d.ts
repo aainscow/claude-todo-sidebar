@@ -10,10 +10,11 @@ export type Section = string
 export type SectionDef = { id: string; title: string; description?: string }
 
 /**
- * approval: needs the person's OK; action: only the person can do it; wait:
- * something on its way; blocker: needs chasing; note: an entry in a custom section.
+ * approval: needs the person's OK; choice: the person picks one of `options`;
+ * action: only the person can do it; wait: something on its way; blocker: needs
+ * chasing; note: an entry in a custom section.
  */
-export type Kind = 'task' | 'approval' | 'action' | 'wait' | 'blocker' | 'note'
+export type Kind = 'task' | 'approval' | 'choice' | 'action' | 'wait' | 'blocker' | 'note'
 
 export type Status = 'todo' | 'doing' | 'waiting' | 'blocked' | 'done' | 'dropped'
 
@@ -27,7 +28,7 @@ export type Actor = 'claude' | 'user' | 'external'
 
 export type LogEntry = { at: string; by: Actor; text: string }
 
-export type Decision = 'approved' | 'discuss'
+export type Decision = 'approved' | 'chosen' | 'discuss'
 
 export type Item = {
   /** `T<n>`, never reused; the person types it as `#T3`. */
@@ -37,7 +38,7 @@ export type Item = {
   title: string
   status: Status
   detail?: string
-  /** For an approval: the exact text or action being approved. */
+  /** For an approval: the exact text or action being approved; for a choice: the question and what each option means. */
   body?: string
   why?: string
   criteria?: Criterion[]
@@ -50,6 +51,10 @@ export type Item = {
   /** What Claude is on right now, for a doing task. */
   progress?: string
   decision?: Decision
+  /** For a choice: the short button labels the person picks from. */
+  options?: string[]
+  /** For a choice: the option the person picked. */
+  choice?: string
   /** A change Claude has not been told about yet. */
   unseen?: string
   /** Start a turn when an external writer's change is seen. */

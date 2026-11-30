@@ -5,6 +5,7 @@ import type { Board, Db, Guidance, Item, Section, View } from '../types'
 import {
   BUILTIN,
   addItems,
+  asks,
   customSections,
   ago,
   blocks,
@@ -48,24 +49,33 @@ const guidance = atom({ plugin: 'todo', key: 'guidance' } as const, emptyGuidanc
 
 export const PROTOCOL = `# To-do pane (plugin "todo")
 The person sees a to-do sidebar beside this chat. It is kept in a per-chat file, not in this transcript, and you maintain it with mcp__todo__list, mcp__todo__get, mcp__todo__add and mcp__todo__update (use these, not any built-in todo tool). It is your plan, your status report to the person and your honesty check, so update it in the same turn as the work:
-- Sections: "claude" for your own work. "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), with the exact text or action in body and why; kind "action" for things only they can do. "waiting" for what you are waiting for that should arrive by itself (a CI or test run, a build, a review in progress, a background job), with who or what it is. "external" only for a blocker a human has to chase up (a VPN or system down, missing permissions or access, a run or reviewer that has stalled), with who naming the person or system; move a wait there once it stalls.
+- Sections: "claude" for your own work. "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), with the exact text or action in body and why; kind "choice" when they must pick between alternatives (below); kind "action" for things only they can do. "waiting" for what you are waiting for that should arrive by itself (a CI or test run, a build, a review in progress, a background job), with who or what it is. "external" only for a blocker a human has to chase up (a VPN or system down, missing permissions or access, a run or reviewer that has stalled), with who naming the person or system; move a wait there once it stalls.
+- To have the person pick between alternatives, add a user item of kind "choice" with options: 2 to 4 short button labels (at most 16 characters each: A / B / C, or a word or two), and put the question and what each option means in body. The pane shows one button per option, and their pick reaches you like an OK. Fewer options are better: offer only the real alternatives, not every variation. Ask one question per item: several separate requests, added together or one after another as the answers come in, usually work better than one item packed with many questions.
 - Custom sections: when a group of items fits none of these (follow-ups, ideas, things to tell someone), add a section with mcp__todo__update top-level sections [{id, title, description}] and put items in it by its id. Don't make a section for a single item.
 - Give every claude task concrete, checkable success criteria and refs to the designs, plans, PRs, trackers and files it rests on. Check each criterion with evidence as you verify it. A task is only done when every criterion passes; otherwise say what is left, or drop it with a reason.
 - Never leave a claude task you are not working on waiting on nothing: the person should never have to tell you to go and do something you put aside. "It would take too long" or "later" is not a reason by itself: if you think a task is too long or too big to do now, add a user approval asking whether to spend that time and put it in the task's blockedBy. Queue plan steps by putting the step before in blockedBy (queued and waiting tasks show grey). Tasks that wait on nothing are flagged to the person, and you are stopped once from ending a turn while any are open: do them, give each what it waits on, or drop it with a reason.
 - Keep exactly one task "doing" while you work, with progress saying what you are on now; log notable steps with note.
 - When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red; a task held only by waiting items (healthy, on their way) shows grey, so don't set its status to blocked. If a wait stalls, move it to external (or set it blocked) and the tasks behind it turn red. Do not ask for approval only in chat: add the approval, then wait for it.
-- The person answers in the pane (OK, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals; for Discuss, answer their comment and revise body if needed (which asks again).
+- The person answers in the pane (OK, one of a choice's options, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals and choices; for Discuss, answer their comment and revise body or options if needed (which asks again).
 - Before ending a turn, make the list match reality: nothing stale in doing, blockers current. After a compaction or when unsure, call mcp__todo__list rather than trusting memory. The person refers to items as #T<n>.
 - The person's general preferences for how this list is used are kept in shared guidance that all of their chats read (below, when there is any), so every chat's list looks the same. When they tell you how they like the list used in general, not only in this chat, record it with mcp__todo__guidance (one short rule each; reword an existing rule rather than adding a near-duplicate) instead of saving it to memory, and tell them the rule's id. Sections every chat should have go there too.
 - Early in a chat with real work, set the list's title and goal (mcp__todo__update, top-level title/goal). Trivial one-step requests need no items. A subagent leaves the list alone unless its task says otherwise.`
 
 const ITEM_SCHEMA = {
   section: { type: 'string', description: 'claude, user, waiting, external, or the id of a custom section (see list)' },
-  kind: { type: 'string', enum: ['task', 'approval', 'action', 'wait', 'blocker', 'note'] },
+  kind: { type: 'string', enum: ['task', 'approval', 'choice', 'action', 'wait', 'blocker', 'note'] },
   title: { type: 'string', description: 'One line' },
   status: { type: 'string', enum: ['todo', 'doing', 'waiting', 'blocked', 'done', 'dropped'] },
   detail: { type: 'string' },
-  body: { type: 'string', description: 'Approval: the exact text or action the person approves' },
+  body: {
+    type: 'string',
+    description: 'Approval: the exact text or action the person approves. Choice: the question and what each option means',
+  },
+  options: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Choice: 2 to 4 short button labels, at most 16 characters each (e.g. "A", "B", "C"); fewer is better',
+  },
   why: { type: 'string' },
   who: { type: 'string', description: 'Person (name and login) or system it waits on' },
   parent: { type: 'string', description: 'Id of the task this is a step of' },
@@ -115,7 +125,9 @@ const TOOLS = [
       'Add items to the to-do sidebar; returns their ids. section claude: your own work, with criteria ' +
       '(success criteria, each a checkable statement) and refs. section user: kind approval (the person ' +
       'presses OK on body, the exact text or action, or discusses it) or kind action (something only they ' +
-      'can do). section waiting: something on its way by itself (CI, a test run, a review), with who. section ' +
+      'can do) or kind choice (the person picks one of options: 2 to 4 short button labels, at most 16 ' +
+      'characters each, such as A/B/C, with the question and what each option means in body; fewer options ' +
+      'are better, and one question per item). section waiting: something on its way by itself (CI, a test run, a review), with who. section ' +
       'external: a blocker a human has to chase up (a system down, permissions), with who. A custom section ' +
       'takes its id (create it first with update sections). blocks lists existing ids that now ' +
       'wait on the new item (adds it to their blockedBy). The person is notified of new user items.',
@@ -147,7 +159,8 @@ const TOOLS = [
       'evidence}]. A claude task cannot be marked done while any criterion is not pass, unless force: true ' +
       'with a note saying why. A claude task can only be waiting or blocked while blockedBy names an open item. ' +
       'blockedBy (replaces), addBlockedBy, removeBlockedBy; refs (replaces), addRefs. ' +
-      'Changing an approval body asks for the OK again. remove: true deletes an item made by mistake ' +
+      "Changing an approval's or choice's body, or a choice's options, asks the person again. " +
+      'options (replaces) makes a user item a choice. remove: true deletes an item made by mistake ' +
       '(otherwise prefer dropped); section moves an item. Top-level title and goal name the list and the ' +
       'chat\'s goal; top-level sections [{id, title, description, remove}] adds, renames or removes custom ' +
       'sections (lowercase id; a section holding items cannot be removed).',
@@ -256,6 +269,22 @@ export function stopText(left: readonly Item[]): string {
     'an external blocker, or, if it is too long or too big to do now, a user approval asking the person whether to ' +
     'spend that time); or mark it done or dropped with a note. Then finish.'
   )
+}
+
+// Hotkeys for a choice's buttons: the first free letter or digit of each
+// label. n, p, d and y stay with the pane; the rest yield while it is open.
+const KEEP = new Set(['n', 'p', 'd', 'y'])
+export function optionKeys(i: Item | undefined): Map<string, string> {
+  const keys = new Map<string, string>()
+  if (!i || i.kind !== 'choice' || !isOpen(i)) return keys
+  const used = new Set(KEEP)
+  for (const o of i.options ?? []) {
+    const k = [...o.toLowerCase()].find(ch => /^[a-z0-9]$/.test(ch) && !used.has(ch))
+    if (!k) continue
+    keys.set(o, k)
+    used.add(k)
+  }
+  return keys
 }
 
 const objs = (v: unknown): Input[] =>
@@ -659,6 +688,9 @@ export const register: Register = (on, options: PluginOptions) => {
     const items = db?.items ?? []
     const n = db ? counts(db) : undefined
     const glance = v.compact || e.props.placement === 'widget'
+    const picking = optionKeys(v.selected ? find(items, v.selected) : undefined)
+    const taken = new Set(picking.values())
+    const hk = (k: string) => (k && !taken.has(k) ? k : undefined)
 
     const select = (id: string) =>
       update($, view, x => ({ ...x, selected: x.selected === id ? null : id, discussing: null }))
@@ -686,7 +718,7 @@ export const register: Register = (on, options: PluginOptions) => {
       if (idle.has(i.id)) return { mark: '?', color: 'warning' }
       if (i.section === 'waiting') return { mark: '◷', color: 'suggestion' }
       if (i.section === 'user') {
-        if (i.kind === 'approval') return i.decision === 'discuss' ? { mark: '…', color: 'suggestion' } : { mark: '?', color: 'warning' }
+        if (asks(i)) return i.decision === 'discuss' ? { mark: '…', color: 'suggestion' } : { mark: '?', color: 'warning' }
         return { mark: '!', color: 'warning' }
       }
       if (i.status === 'doing') return { mark: '▶', color: 'suggestion' }
@@ -713,7 +745,7 @@ export const register: Register = (on, options: PluginOptions) => {
           <Box flexGrow={1}>
             <Text bold wrap="truncate-end">{db?.title || TITLE}</Text>
           </Box>
-          <Button key="compact" plain dimColor hotkey="c" label={glance ? '[+]' : '[–]'} onPress={compact} />
+          <Button key="compact" plain dimColor hotkey={hk('c')} label={glance ? '[+]' : '[–]'} onPress={compact} />
         </Box>
         {db?.goal ? <Text dimColor wrap="wrap">Goal: {db.goal}</Text> : null}
         {counter}
@@ -762,7 +794,13 @@ export const register: Register = (on, options: PluginOptions) => {
       if (isOpen(i) && i.section === 'user' && i.kind === 'approval') {
         list.push(<Button key={`ok:${i.id}`} label="OK" hotkey="o" variant="primary" onPress={() => act($, i.id, 'approve')} />)
       }
-      if (isOpen(i) && i.section === 'user' && i.kind !== 'approval') {
+      if (isOpen(i) && i.section === 'user' && i.kind === 'choice') {
+        const keys = optionKeys(i)
+        for (const [k, o] of (i.options ?? []).entries()) {
+          list.push(<Button key={`opt:${i.id}:${k}`} label={o} hotkey={keys.get(o)} variant="primary" onPress={() => act($, i.id, 'choose', o)} />)
+        }
+      }
+      if (isOpen(i) && i.section === 'user' && !asks(i)) {
         list.push(<Button key={`done:${i.id}`} label="Done" hotkey="x" variant="primary" onPress={() => act($, i.id, 'done')} />)
       }
       if (isOpen(i) && i.section === 'external') {
@@ -811,12 +849,13 @@ export const register: Register = (on, options: PluginOptions) => {
         <Box key={`d:${i.id}`} flexDirection="column" paddingLeft={3} marginBottom={1}>
           {i.progress && isOpen(i) ? <Text color="suggestion" wrap="wrap">Now: {i.progress}</Text> : null}
           {i.detail ? <Text wrap="wrap">{i.detail}</Text> : null}
-          {i.body ? <Text bold>{i.kind === 'approval' ? 'To approve:' : 'Text:'}</Text> : null}
+          {i.body ? <Text bold>{i.kind === 'approval' ? 'To approve:' : i.kind === 'choice' ? 'Choose:' : 'Text:'}</Text> : null}
           {i.body ? (
-            <Box borderStyle="round" borderColor={i.kind === 'approval' ? 'warning' : undefined} paddingX={1}>
+            <Box borderStyle="round" borderColor={asks(i) ? 'warning' : undefined} paddingX={1}>
               <Text wrap="wrap">{i.body}</Text>
             </Box>
           ) : null}
+          {i.choice ? <Text color="success" wrap="wrap">You chose: {i.choice}</Text> : null}
           {i.why ? <Text dimColor wrap="wrap">Why: {i.why}</Text> : null}
           {i.decision === 'discuss' ? <Text color="suggestion">You asked to discuss this; Claude is revising or answering.</Text> : null}
           {c.total ? <Text bold>Success criteria {c.pass}/{c.total}</Text> : null}
@@ -881,6 +920,7 @@ export const register: Register = (on, options: PluginOptions) => {
           <Button key={`row:${i.id}`} plain dimColor={!isOpen(i)} onPress={() => select(i.id)}>
             <Text color={st.color} bold={picked}>{pad}{picked ? '▾' : ' '}{st.mark} {i.id} {i.title}</Text>
             {c.total ? <Text color={c.fail ? 'error' : c.pass === c.total ? 'success' : 'subtle'}> {c.pass}/{c.total}</Text> : ''}
+            {i.choice ? <Text color="success"> → {i.choice}</Text> : ''}
             {stale ? <Text color="warning"> stale {ago(i.updated, nowMs)}</Text> : ''}
             {idle.has(i.id) ? <Text color="warning"> waits on nothing</Text> : ''}
           </Button>
@@ -913,7 +953,7 @@ export const register: Register = (on, options: PluginOptions) => {
 
     const section = (key: string, hotkey: string, heading: string, color: string | undefined, body: () => RenderChildren, count: number) => (
       <Box key={`s:${key}`} flexDirection="column" marginTop={1}>
-        <Button key={`fold:${key}`} plain hotkey={hotkey} onPress={() => fold(key)}>
+        <Button key={`fold:${key}`} plain hotkey={hk(hotkey)} onPress={() => fold(key)}>
           <Text bold color={color}>{v.folded.includes(key) ? '▸' : '▾'} {heading}</Text>
           <Text dimColor> ({count})</Text>
         </Button>
@@ -947,7 +987,7 @@ export const register: Register = (on, options: PluginOptions) => {
         mine('claude').length)}
         {section('user', '2', 'You', mine('user').length ? 'warning' : undefined, () =>
           mine('user').length
-            ? [...mine('user').filter(i => i.kind === 'approval'), ...mine('user').filter(i => i.kind !== 'approval')].map(i => row(i))
+            ? [...mine('user').filter(asks), ...mine('user').filter(i => !asks(i))].map(i => row(i))
             : <Text dimColor>  nothing waits on you</Text>,
         mine('user').length)}
         {section('waiting', '3', 'Waiting for', red('waiting'), () =>
@@ -974,7 +1014,11 @@ export const register: Register = (on, options: PluginOptions) => {
           <Button key="next" plain dimColor hotkey="n" label="next" onPress={() => step(1)} />
           <Text dimColor>  </Text>
           <Button key="prev" plain dimColor hotkey="p" label="prev" onPress={() => step(-1)} />
-          <Text dimColor wrap="wrap">  · o OK · d discuss · y copy · x done · 1-9 fold · #T3 in a prompt</Text>
+          <Text dimColor wrap="wrap">
+            {picking.size
+              ? `  · ${[...picking].map(([o, k]) => `${k} ${o}`).join(' · ')} · d discuss · y copy`
+              : '  · o OK · d discuss · y copy · x done · 1-9 fold · #T3 in a prompt'}
+          </Text>
         </Box>
       </Box>
     )

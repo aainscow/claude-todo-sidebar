@@ -845,55 +845,59 @@ export const register: Register = (on, options: PluginOptions) => {
       const by = openBlockers(i, items)
       const holds = blocks(i, items)
       const c = criteriaCount(i)
+      // The Discuss field sits outside the indented part: an Input inside a
+      // padded Box in a narrow pane draws only its first line.
       return (
-        <Box key={`d:${i.id}`} flexDirection="column" paddingLeft={3} marginBottom={1}>
-          {i.progress && isOpen(i) ? <Text color="suggestion" wrap="wrap">Now: {i.progress}</Text> : null}
-          {i.detail ? <Text wrap="wrap">{i.detail}</Text> : null}
-          {i.body ? <Text bold>{i.kind === 'approval' ? 'To approve:' : i.kind === 'choice' ? 'Choose:' : 'Text:'}</Text> : null}
-          {i.body ? (
-            <Box borderStyle="round" borderColor={asks(i) ? 'warning' : undefined} paddingX={1}>
-              <Text wrap="wrap">{i.body}</Text>
-            </Box>
-          ) : null}
-          {i.choice ? <Text color="success" wrap="wrap">You chose: {i.choice}</Text> : null}
-          {i.why ? <Text dimColor wrap="wrap">Why: {i.why}</Text> : null}
-          {i.decision === 'discuss' ? <Text color="suggestion">You asked to discuss this; Claude is revising or answering.</Text> : null}
-          {c.total ? <Text bold>Success criteria {c.pass}/{c.total}</Text> : null}
-          {(i.criteria ?? []).map((cr, k) => (
-            <Box key={`c:${i.id}:${k}`} flexDirection="column">
-              <Text wrap="wrap" color={cr.state === 'pass' ? 'success' : cr.state === 'fail' ? 'error' : undefined}>
-                {cr.state === 'pass' ? '✓' : cr.state === 'fail' ? '✗' : '○'} {cr.text}
-              </Text>
-              {cr.evidence ? <Text dimColor wrap="wrap">    {cr.evidence}</Text> : null}
-            </Box>
-          ))}
-          {by.map(o => (
-            <Text key={`b:${i.id}:${o.id}`} color={isHeld(i, items) ? 'inactive' : 'error'} wrap="wrap">
-              {isHeld(i, items) ? 'Waits for' : 'Blocked by'} {o.id} {o.title}{o.who ? ` (${o.who})` : o.section === 'user' ? ' (you)' : ''}
-            </Text>
-          ))}
-          {holds.map(o => (
-            <Text key={`h:${i.id}:${o.id}`} color="warning" wrap="wrap">Holds up {o.id} {o.title}</Text>
-          ))}
-          {(i.refs ?? []).map((r, k) =>
-            r.url ? (
-              <Box key={`r:${i.id}:${k}`}>
-                <Text dimColor>↗ </Text>
-                <Link href={r.url} label={r.label} />
+        <Box key={`d:${i.id}`} flexDirection="column" marginBottom={1}>
+          <Box key={`dp:${i.id}`} flexDirection="column" paddingLeft={3}>
+            {i.progress && isOpen(i) ? <Text color="suggestion" wrap="wrap">Now: {i.progress}</Text> : null}
+            {i.detail ? <Text wrap="wrap">{i.detail}</Text> : null}
+            {i.body ? <Text bold>{i.kind === 'approval' ? 'To approve:' : i.kind === 'choice' ? 'Choose:' : 'Text:'}</Text> : null}
+            {i.body ? (
+              <Box borderStyle="round" borderColor={asks(i) ? 'warning' : undefined} paddingX={1}>
+                <Text wrap="wrap">{i.body}</Text>
               </Box>
-            ) : (
-              <Text key={`r:${i.id}:${k}`} dimColor wrap="wrap">▤ {r.label}</Text>
-            ),
-          )}
-          <Text dimColor wrap="truncate-end">
-            {i.section}/{i.kind} · {i.status}{i.who ? ` · ${i.who}` : ''}{i.parent ? ` · under ${i.parent}` : ''} · updated {ago(i.updated, nowMs)} ago
-          </Text>
-          {(i.log ?? []).slice(-4).map((l, k) => (
-            <Text key={`l:${i.id}:${k}`} dimColor wrap="truncate-end">
-              {ago(l.at, nowMs).padStart(3)} {l.by === 'user' ? 'you' : l.by}: {l.text}
+            ) : null}
+            {i.choice ? <Text color="success" wrap="wrap">You chose: {i.choice}</Text> : null}
+            {i.why ? <Text dimColor wrap="wrap">Why: {i.why}</Text> : null}
+            {i.decision === 'discuss' ? <Text color="suggestion">You asked to discuss this; Claude is revising or answering.</Text> : null}
+            {c.total ? <Text bold>Success criteria {c.pass}/{c.total}</Text> : null}
+            {(i.criteria ?? []).map((cr, k) => (
+              <Box key={`c:${i.id}:${k}`} flexDirection="column">
+                <Text wrap="wrap" color={cr.state === 'pass' ? 'success' : cr.state === 'fail' ? 'error' : undefined}>
+                  {cr.state === 'pass' ? '✓' : cr.state === 'fail' ? '✗' : '○'} {cr.text}
+                </Text>
+                {cr.evidence ? <Text dimColor wrap="wrap">    {cr.evidence}</Text> : null}
+              </Box>
+            ))}
+            {by.map(o => (
+              <Text key={`b:${i.id}:${o.id}`} color={isHeld(i, items) ? 'inactive' : 'error'} wrap="wrap">
+                {isHeld(i, items) ? 'Waits for' : 'Blocked by'} {o.id} {o.title}{o.who ? ` (${o.who})` : o.section === 'user' ? ' (you)' : ''}
+              </Text>
+            ))}
+            {holds.map(o => (
+              <Text key={`h:${i.id}:${o.id}`} color="warning" wrap="wrap">Holds up {o.id} {o.title}</Text>
+            ))}
+            {(i.refs ?? []).map((r, k) =>
+              r.url ? (
+                <Box key={`r:${i.id}:${k}`}>
+                  <Text dimColor>↗ </Text>
+                  <Link href={r.url} label={r.label} />
+                </Box>
+              ) : (
+                <Text key={`r:${i.id}:${k}`} dimColor wrap="wrap">▤ {r.label}</Text>
+              ),
+            )}
+            <Text dimColor wrap="truncate-end">
+              {i.section}/{i.kind} · {i.status}{i.who ? ` · ${i.who}` : ''}{i.parent ? ` · under ${i.parent}` : ''} · updated {ago(i.updated, nowMs)} ago
             </Text>
-          ))}
-          <Box flexWrap="wrap">{buttons(i)}</Box>
+            {(i.log ?? []).slice(-4).map((l, k) => (
+              <Text key={`l:${i.id}:${k}`} dimColor wrap="truncate-end">
+                {ago(l.at, nowMs).padStart(3)} {l.by === 'user' ? 'you' : l.by}: {l.text}
+              </Text>
+            ))}
+            <Box flexWrap="wrap">{buttons(i)}</Box>
+          </Box>
           {v.discussing === i.id ? (
             <Field
               key={`say:${i.id}`}

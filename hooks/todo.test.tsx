@@ -440,3 +440,30 @@ test('option hotkeys leave next, prev, discuss and copy alone', async ($, on) =>
   expect((await ui.find({ key: 'disc:T1' }))?.props.hotkey).toBe('d')
   await ui.unmount()
 })
+
+// The boxes from the top of a drawn tree down to the element keyed `key`.
+function boxesAbove(tree: unknown, key: string): Record<string, unknown>[] | undefined {
+  const node = tree as { type?: string; props?: Record<string, unknown>; children?: unknown[] }
+  if (!node || typeof node !== 'object') return undefined
+  if (node.props?.key === key) return []
+  for (const kid of node.children ?? []) {
+    const below = boxesAbove(kid, key)
+    if (below) return node.type === 'Box' ? [node.props ?? {}, ...below] : below
+  }
+  return undefined
+}
+
+test('the Discuss field is not in an indented box, which a narrow pane draws as one cut-off line', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'user', kind: 'approval', title: 'Post it', body: 'LGTM' }] })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 64 } })
+  await ui.press({ key: 'row:T1' })
+  await ui.press({ key: 'disc:T1' })
+  const boxes = boxesAbove(await ui.drawn(), 'say:T1')
+  expect(boxes?.length).toBeGreaterThan(0)
+  for (const b of boxes ?? []) {
+    expect([b.paddingLeft, b.paddingX, b.padding, b.marginLeft, b.marginX, b.margin].filter(x => x)).toEqual([])
+  }
+  await ui.unmount()
+})

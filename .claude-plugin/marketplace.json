@@ -8,7 +8,7 @@
     {
       "name": "todo",
       "source": "./",
-      "description": "A to-do sidebar the agent keeps in a per-chat file: its tasks with success criteria, your approvals and choices, what it waits for, and blockers to chase up"
+      "description": "A to-do sidebar the agent keeps in a per-chat file: its tasks with success criteria, your approvals and choices, what it waits for, blockers to chase up, and one Inbox every chat shares"
     }
   ]
 }

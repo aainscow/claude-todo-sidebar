@@ -1,7 +1,7 @@
 {
   "name": "todo",
-  "version": "0.3.1",
-  "description": "A to-do sidebar the agent keeps in a per-chat file: its own tasks with success criteria, the person's approvals, choices and actions, what it waits for, blockers to chase up (in red), custom sections and guidance shared by all chats",
+  "version": "0.4.0",
+  "description": "A to-do sidebar the agent keeps in a per-chat file: its own tasks with success criteria, the person's approvals, choices and actions, what it waits for, blockers to chase up (in red), custom sections and guidance shared by all chats, plus one Inbox every chat shares for reminders and later work, with optional scheduled Claude runs",
   "author": {
     "name": "Alex Ainscow",
     "url": "https://github.com/aainscow"
@@ -33,6 +33,18 @@
       "title": "Stale after (minutes)",
       "description": "A doing item not updated for this long is marked stale.",
       "default": 30
+    },
+    "laterRuns": {
+      "type": "boolean",
+      "title": "Scheduled Claude runs",
+      "description": "Off by default. Inbox items parked for Claude with a due date and time get an Approve run button; once you press it, a headless Claude run does the item when its time comes (open chats check each minute) and marks it done. Only your press in the sidebar approves a run.",
+      "default": false
+    },
+    "dailySummary": {
+      "type": "boolean",
+      "title": "Morning summary",
+      "description": "Once a day, the first chat you open shows how many Inbox items are open and which are due today or overdue, and tells Claude the same once. Turn off to skip it.",
+      "default": true
     }
   }
 }

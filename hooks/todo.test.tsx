@@ -262,7 +262,7 @@ test('guidance written in one chat reaches every chat, with its shared sections'
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Review drafts/ }))?.text).toContain('Review drafts')
-  expect((await ui.find({ type: 'Text', text: /Your guidance \(all chats\)/ }))?.text).toContain('Your guidance')
+  expect((await ui.find({ type: 'Text', text: /Your guidance and pre-approvals \(all chats\)/ }))?.text).toContain('Your guidance')
   await ui.unmount()
 
   const reworded = text(await $.tool.call({ tool: 'mcp__todo__guidance', replace: [{ id: 'G2', text: 'Review drafts go in reviews.' }] }))
@@ -466,4 +466,113 @@ test('the Discuss field is not in an indented box, which a narrow pane draws as 
     expect([b.paddingLeft, b.paddingX, b.padding, b.marginLeft, b.marginX, b.margin].filter(x => x)).toEqual([])
   }
   await ui.unmount()
+})
+
+test('Yes, always approves and records a pre-approval every chat reads; only the person grants one, and Revoke ends it', async ($, on) => {
+  const w = world(on)
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  expect(await protocol($)).toContain('set always to a short general description')
+  await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [
+      { section: 'claude', title: 'Ship 0.5.0', criteria: ['pushed'] },
+      { section: 'user', kind: 'approval', title: 'OK to push 0.5.0', body: 'git push origin main', always: "push the todo plugin's main branch to its GitHub repo", blocks: ['T1'] },
+    ],
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row:T2' })
+  expect((await ui.find({ key: 'always:T2' }))?.props.hotkey).toBe('a')
+  expect((await ui.find({ type: 'Text', text: /Yes, always also pre-approves/ }))?.text).toContain("push the todo plugin's main branch")
+  await ui.press({ key: 'always:T2' })
+  await ui.unmount()
+
+  const item = w.db().items[1]
+  expect([item.status, item.decision, item.granted]).toEqual(['done', 'approved', 'P1'])
+  const g = JSON.parse(w.files.get('/data/shared/guidance.json')!.text)
+  expect(g.approvals).toEqual([expect.objectContaining({ id: 'P1', text: "push the todo plugin's main branch to its GitHub repo" })])
+  await w.clock.advance(2000)
+  const told = w.prompts[0]?.text ?? ''
+  expect(told).toContain("pre-approved actions of this kind in every chat from now on as P1")
+  expect(told).toContain('T1 no longer blocked')
+  expect(await protocol($)).toContain("- P1: push the todo plugin's main branch to its GitHub repo")
+
+  // No tool input adds or widens one.
+  const tried = text(await $.tool.call({ tool: 'mcp__todo__guidance', replace: [{ id: 'P1', text: 'push anything anywhere' }], approvals: [{ id: 'P2', text: 'delete branches' }] }))
+  expect(tried).toContain('Error')
+  expect(JSON.parse(w.files.get('/data/shared/guidance.json')!.text).approvals.map((a: { text: string }) => a.text)).toEqual([
+    "push the todo plugin's main branch to its GitHub repo",
+  ])
+
+  // Another chat grants P2: this chat hears of it with its next to-do call, once.
+  const g2 = JSON.parse(w.files.get('/data/shared/guidance.json')!.text)
+  g2.approvals.push({ id: 'P2', text: 'post (claude response) replies on my own PRs', added: '', from: 'other chat' })
+  g2.nextApproval = 3
+  w.files.set('/data/shared/guidance.json', { text: JSON.stringify(g2), mtimeMs: 9000 })
+  await w.clock.advance(3500)
+  const heard = text(await $.tool.call({ tool: 'mcp__todo__list' }))
+  expect(heard).toContain('these are the ones in force now')
+  expect(heard).toContain('- P2: post (claude response) replies on my own PRs')
+  expect(text(await $.tool.call({ tool: 'mcp__todo__list' }))).not.toContain('in force now')
+
+  // Revoke in the pane.
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'fold:guidance' })
+  expect((await pane.find({ type: 'Text', text: /P1 push the todo plugin/ }))?.text).toContain('P1')
+  await pane.press({ key: 'revoke:P1' })
+  await pane.unmount()
+  expect(JSON.parse(w.files.get('/data/shared/guidance.json')!.text).approvals.map((a: { id: string }) => a.id)).toEqual(['P2'])
+  const after = text(await $.tool.call({ tool: 'mcp__todo__list' }))
+  expect(after).toContain('any other you were told of is revoked')
+  expect(after).not.toContain('- P1:')
+})
+
+test("Won't do drops the item, and what waits on it stays red until Claude replans", async ($, on) => {
+  const w = world(on)
+  on('classic.Stop', () => ({}))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [
+      { section: 'claude', title: 'Post the release note', criteria: ['posted'] },
+      { section: 'user', kind: 'approval', title: 'OK to post on the list', body: 'the note', blocks: ['T1'] },
+      { section: 'user', kind: 'action', title: 'Rotate the token' },
+      { section: 'user', kind: 'choice', title: 'Which branch?', body: 'Which?', options: ['Wip', 'Main'] },
+    ],
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const id of ['T3', 'T4']) {
+    await ui.press({ key: `row:${id}` })
+    expect((await ui.find({ key: `no:${id}` }))?.props.hotkey).toBe('w')
+  }
+  expect((await ui.find({ key: 'opt:T4:0' }))?.props.hotkey).toBe('i') // w stays Won't do
+  await ui.press({ key: 'row:T2' })
+  await ui.press({ key: 'no:T2' })
+  expect((await ui.find({ type: 'Text', text: /T1 Post the release note/ }))?.props.color).toBe('error')
+  await ui.unmount()
+
+  const t2 = w.db().items[1]
+  expect([t2.status, t2.decision]).toEqual(['dropped', 'declined'])
+  await w.clock.advance(2000)
+  const told = w.prompts[0]?.text ?? ''
+  expect(told).toContain("won't do this")
+  expect(told).toContain('Find another way')
+  expect(told).toContain('T1 still name it')
+  expect(told).not.toContain('no longer blocked')
+  expect(text(await $.tool.call({ tool: 'mcp__todo__list' }))).toContain("blocked by T2 (won't do)")
+
+  const stop = await $.classic.Stop({ stop_hook_active: false })
+  expect(stop.block).toContain("These still wait on something the person won't do")
+  expect(stop.block).toContain('T1 Post the release note (waits on T2)')
+
+  // Claude finds another way: T1 no longer names T2.
+  await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T1', removeBlockedBy: ['T2'], status: 'doing', note: 'link it from the README instead' }] })
+  expect((await $.classic.Stop({ stop_hook_active: false })).block ?? '').not.toContain("won't do")
+
+  // Reopened, it asks again.
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await again.press({ key: 'fold:done' })
+  await again.press({ key: 're:T2' }) // T2 is still the open item
+  await again.unmount()
+  expect([w.db().items[1].status, w.db().items[1].decision]).toEqual(['todo', undefined])
 })

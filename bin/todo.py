@@ -13,7 +13,7 @@ seconds of a change, and Claude hears of every status change made here.
   todo.py [-s SESSION] add user "Which fix?" options=A,B body="A: revert. B: patch."
   todo.py guidance                      the guidance every chat follows
   todo.py guidance add "Name the person on anything that waits on a human."
-  todo.py guidance rm G2
+  todo.py guidance rm G2                (or rm P2 to revoke a pre-approval)
   todo.py inbox                         the Inbox every chat shares
   todo.py inbox add "Call the bank" due=Friday [for=claude] [detail=...] [tag=home]
   todo.py inbox done I3                 (or drop I3, reopen I3)
@@ -109,7 +109,9 @@ def guidance(args):
             print(f"{r['id']:>4} {r['text']}")
         for s in g.get("sections", []):
             print(f"  section {s['id']}: {s['title']}")
-        if not g.get("rules") and not g.get("sections"):
+        for a in g.get("approvals", []):
+            print(f"{a['id']:>4} pre-approved: {a['text']}")
+        if not g.get("rules") and not g.get("sections") and not g.get("approvals"):
             print("no guidance yet")
         return
     path = guidance_path()
@@ -122,10 +124,12 @@ def guidance(args):
             g.setdefault("rules", []).append({"id": f"G{n}", "text": args.text, "added": now(), "from": "todo.py"})
             g["nextId"] = n + 1
         else:
+            # rm takes a rule (G3) or revokes a pre-approval (P2); only the pane's Yes, always grants one.
             want = args.text.lstrip("#").upper()
-            if not any(r["id"] == want for r in g.get("rules", [])):
-                sys.exit(f"no rule {want}")
-            g["rules"] = [r for r in g["rules"] if r["id"] != want]
+            key = "approvals" if want.startswith("P") else "rules"
+            if not any(r["id"] == want for r in g.get(key, [])):
+                sys.exit(f"no {'pre-approval' if key == 'approvals' else 'rule'} {want}")
+            g[key] = [r for r in g[key] if r["id"] != want]
         save(path, g)
     print("saved; every chat reads it within seconds")
 

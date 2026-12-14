@@ -28,8 +28,7 @@ export type Actor = 'claude' | 'user' | 'external'
 
 export type LogEntry = { at: string; by: Actor; text: string }
 
-/** declined: the person pressed Won't do; the item is dropped and what waits on it stays red until Claude replans. */
-export type Decision = 'approved' | 'chosen' | 'discuss' | 'declined'
+export type Decision = 'approved' | 'chosen' | 'discuss'
 
 export type Item = {
   /** `T<n>`, never reused; the person types it as `#T3`. */
@@ -56,10 +55,6 @@ export type Item = {
   options?: string[]
   /** For a choice: the option the person picked. */
   choice?: string
-  /** For an approval: the kind of action Yes, always pre-approves, as Claude worded it (else the title). */
-  always?: string
-  /** The pre-approval (P<n>) the person granted with Yes, always on this item. */
-  granted?: string
   /** A change Claude has not been told about yet. */
   unseen?: string
   /** Start a turn when an external writer's change is seen. */
@@ -86,10 +81,7 @@ export type Db = {
 /** One rule of the person's guidance for using the list. */
 export type Rule = { id: string; text: string; added: string; from: string }
 
-/** A kind of action the person pre-approved with Yes, always: every chat may do it without asking. */
-export type Standing = { id: string; text: string; added: string; from: string; item?: string }
-
-/** Shared by every chat: the person's rules for the list, the sections all chats have, and their pre-approvals. */
+/** Shared by every chat: the person's rules for the list and the sections all chats have. */
 export type Guidance = {
   version: 1
   rev: number
@@ -97,9 +89,6 @@ export type Guidance = {
   nextId: number
   rules: Rule[]
   sections: SectionDef[]
-  /** `P<n>`, granted only by the person's press of Yes, always. */
-  approvals: Standing[]
-  nextApproval: number
 }
 
 /** user: a reminder for the person; claude: work Claude should pick up later. */

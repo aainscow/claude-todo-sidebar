@@ -1,14 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register, RenderChildren } from 'claude-code'
 
-import type { Board, Db, Guidance, Inbox, InboxItem, Item, Origin, Section, Standing, View } from '../types'
+import type { Board, Db, Guidance, Inbox, InboxItem, Item, Origin, Section, View } from '../types'
 import {
   BUILTIN,
   addItems,
-  alwaysText,
   asks,
-  declined,
-  stuckOnDeclined,
   customSections,
   ago,
   blocks,
@@ -32,7 +29,7 @@ import {
   userAct,
 } from './db'
 import type { UserAct } from './db'
-import { applyGuidance, approvalsText, emptyGuidance, grantApproval, guidanceText, normalizeGuidance } from './guidance'
+import { applyGuidance, emptyGuidance, guidanceText, normalizeGuidance } from './guidance'
 import {
   addToInbox,
   approveRun,
@@ -74,7 +71,7 @@ const view = atom(
   { selected: null, discussing: null, folded: ['done', 'guidance'], compact: false, hidden: false, unplaced: false } as View,
   { shape: 'view-1' },
 )
-const guidance = atom({ plugin: 'todo', key: 'guidance' } as const, emptyGuidance() as Guidance, { shape: 'guidance-2' })
+const guidance = atom({ plugin: 'todo', key: 'guidance' } as const, emptyGuidance() as Guidance, { shape: 'guidance-1' })
 const inbox = atom({ plugin: 'todo', key: 'inbox' } as const, emptyInbox() as Inbox, { shape: 'inbox-1' })
 
 export const PROTOCOL = `# To-do pane (plugin "todo")
@@ -86,9 +83,7 @@ The person sees a to-do sidebar beside this chat. It is kept in a per-chat file,
 - Never leave a claude task you are not working on waiting on nothing: the person should never have to tell you to go and do something you put aside. "It would take too long" or "later" is not a reason by itself: if you think a task is too long or too big to do now, add a user approval asking whether to spend that time and put it in the task's blockedBy. Queue plan steps by putting the step before in blockedBy (queued and waiting tasks show grey). Tasks that wait on nothing are flagged to the person, and you are stopped once from ending a turn while any are open: do them, give each what it waits on, or drop it with a reason.
 - Keep exactly one task "doing" while you work, with progress saying what you are on now; log notable steps with note.
 - When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red; a task held only by waiting items (healthy, on their way) shows grey, so don't set its status to blocked. If a wait stalls, move it to external (or set it blocked) and the tasks behind it turn red. Do not ask for approval only in chat: add the approval, then wait for it.
-- The person answers in the pane (OK, Yes always, one of a choice's options, Won't do, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals and choices; for Discuss, answer their comment and revise body or options if needed (which asks again).
-- Won't do on an approval, a choice or an action means the person will not do or allow it. The item is dropped, and the tasks that name it in blockedBy stay red until you replan: find another way to reach the goal without it, or drop what depends on it, and either way take it out of their blockedBy. Don't ask for the same thing again in other words; if you think they should reconsider, say why in chat.
-- Pre-approvals: with each approval, set always to a short general description of the kind of action it is, as narrow as fits (e.g. "push the todo plugin's main branch to its GitHub repo"). The person may press Yes, always: that approves this one and records the kind as a pre-approval (P<n>) that every chat sees. For an action that clearly falls under a pre-approval, don't add an approval: do it, and name the P<n> in a note or your reply. When unsure, ask as usual. Only the person grants pre-approvals; keep them out of memory.
+- The person answers in the pane (OK, one of a choice's options, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals and choices; for Discuss, answer their comment and revise body or options if needed (which asks again).
 - Before ending a turn, make the list match reality: nothing stale in doing, blockers current. After a compaction or when unsure, call mcp__todo__list rather than trusting memory. The person refers to items as #T<n>.
 - The person's general preferences for how this list is used are kept in shared guidance that all of their chats read (below, when there is any), so every chat's list looks the same. When they tell you how they like the list used in general, not only in this chat, record it with mcp__todo__guidance (one short rule each; reword an existing rule rather than adding a near-duplicate) instead of saving it to memory, and tell them the rule's id. Sections every chat should have go there too.
 - Early in a chat with real work, set the list's title and goal (mcp__todo__update, top-level title/goal). Trivial one-step requests need no items. A subagent leaves the list alone unless its task says otherwise.
@@ -108,10 +103,6 @@ const ITEM_SCHEMA = {
     type: 'array',
     items: { type: 'string' },
     description: 'Choice: 2 to 4 short button labels, at most 16 characters each (e.g. "A", "B", "C"); fewer is better',
-  },
-  always: {
-    type: 'string',
-    description: 'Approval: the kind of action Yes, always would pre-approve in every chat, as narrow as fits (e.g. "push the todo plugin\'s main branch to its GitHub repo")',
   },
   why: { type: 'string' },
   who: { type: 'string', description: 'Person (name and login) or system it waits on' },
@@ -258,8 +249,7 @@ const TOOLS = [
     description:
       "The person's guidance for using the to-do list, shared by all of their chats on this machine (every " +
       "chat reads it with its instructions). Call with no arguments to read it. add: new rules, each one short " +
-      'sentence; replace [{id, text}] rewords a rule; remove takes rule ids (G<n>), or pre-approval ids (P<n>) to ' +
-      'revoke one when the person asks (only the person grants them, with Yes, always). sections [{id, title, ' +
+      'sentence; replace [{id, text}] rewords a rule; remove takes rule ids (G<n>). sections [{id, title, ' +
       'description, remove}] defines custom sections every chat shows. Record general preferences about the ' +
       'list here, not in memory; keep chat-specific things out.',
     inputSchema: {
@@ -394,17 +384,9 @@ export function stopText(left: readonly Item[]): string {
   )
 }
 
-function declinedText(stuck: readonly Item[], items: readonly Item[]): string {
-  return (
-    "These still wait on something the person won't do (Won't do):\n" +
-    stuck.map(i => `- ${i.id} ${i.title} (waits on ${(i.blockedBy ?? []).filter(id => { const b = find(items, id); return !!b && declined(b) }).join(', ')})`).join('\n') +
-    "\nFor each one: find another way to do it and take the declined item out of its blockedBy, or drop it with a note. Then finish."
-  )
-}
-
 // Hotkeys for a choice's buttons: the first free letter or digit of each
-// label. n, p, d, y and w stay with the pane; the rest yield while it is open.
-const KEEP = new Set(['n', 'p', 'd', 'y', 'w'])
+// label. n, p, d and y stay with the pane; the rest yield while it is open.
+const KEEP = new Set(['n', 'p', 'd', 'y'])
 export function optionKeys(i: Item | undefined): Map<string, string> {
   const keys = new Map<string, string>()
   if (!i || i.kind !== 'choice' || !isOpen(i)) return keys
@@ -505,63 +487,18 @@ async function loadGuide($: EngineInterface): Promise<Guidance> {
   return g
 }
 
-async function saveGuide($: EngineInterface, g: Guidance) {
-  const path = await guidePath($)
-  await $.fs.write(path, JSON.stringify(g, null, 1) + '\n')
-  guideMtime = (await $.fs.stat(path).catch(() => undefined))?.mtimeMs ?? -1
-  await update($, guidance, () => g)
-}
-
 async function commitGuide($: EngineInterface, input: Input, from: string) {
   return serial(async () => {
     const cur = await loadGuide($)
     const r = applyGuidance(cur, input, await iso($), from)
-    if (r.changed) await saveGuide($, r.g)
+    if (r.changed) {
+      const path = await guidePath($)
+      await $.fs.write(path, JSON.stringify(r.g, null, 1) + '\n')
+      guideMtime = (await $.fs.stat(path).catch(() => undefined))?.mtimeMs ?? -1
+      await update($, guidance, () => r.g)
+    }
     return r
   })
-}
-
-// The pre-approvals this chat's Claude was last told of here. A thread keeps
-// the system prompt it started with, so the list rides along with the next
-// prompt or to-do tool result once after a start or reload (null: not known),
-// and again whenever a grant or a revoke (here or in another chat) changes it.
-let toldApprovals: string | null = null
-const approvalsKey = (a: readonly Standing[]) => JSON.stringify(a.map(x => [x.id, x.text]))
-
-async function approvalNews($: EngineInterface): Promise<string> {
-  const now = (await loadGuide($).catch(() => read($, guidance))).approvals
-  const key = approvalsKey(now)
-  if (key === toldApprovals || (toldApprovals === null && !now.length)) {
-    toldApprovals = key
-    return ''
-  }
-  toldApprovals = key
-  return now.length
-    ? `The person's pre-approvals changed; these are the ones in force now, in every chat (any other you were told of is revoked):\n${approvalsText(now)}`
-    : 'The person revoked every pre-approval: ask for approval as usual.'
-}
-
-// Yes, always: the pre-approval goes in the shared guidance first, then the
-// item is approved naming it.
-async function grantAlways($: EngineInterface, id: string) {
-  const db = (await read($, board)).db
-  const i = db ? find(db.items, id) : undefined
-  if (!i || !isOpen(i) || i.section !== 'user' || i.kind !== 'approval') return
-  const session = await $.session.id()
-  const from = db?.title || session.slice(0, 8)
-  const pid = await serial(async () => {
-    const r = grantApproval(await loadGuide($), alwaysText(i), await iso($), from, `${session.slice(0, 8)} ${i.id}`)
-    await saveGuide($, r.g)
-    if (toldApprovals !== null) toldApprovals = approvalsKey(r.g.approvals)
-    return r.id
-  })
-  await act($, id, 'always', pid)
-}
-
-async function revoke($: EngineInterface, pid: string) {
-  const from = (await read($, board)).db?.title || (await $.session.id()).slice(0, 8)
-  const r = await commitGuide($, { remove: [pid] }, from)
-  $.ui.toast(r.changed ? `${pid} revoked: no chat may use it from its next step` : `${pid}: ${r.errors.join('; ')}`)
 }
 
 async function shared($: EngineInterface) {
@@ -799,11 +736,7 @@ async function savePrefs($: EngineInterface) {
 
 async function lead($: EngineInterface): Promise<string> {
   const notes = await heard($)
-  const news = await approvalNews($)
-  return (
-    (notes.length ? `The person changed these in the pane since you last looked:\n${notes.map(n => `- ${n}`).join('\n')}\n\n` : '') +
-    (news ? `${news}\n\n` : '')
-  )
+  return notes.length ? `The person changed these in the pane since you last looked:\n${notes.map(n => `- ${n}`).join('\n')}\n\n` : ''
 }
 
 async function sidebarCommand($: EngineInterface, args: string) {
@@ -1076,9 +1009,8 @@ export const register: Register = (on, options: PluginOptions) => {
     if (e.stop_hook_active || r.block) return r
     const db = await load($).catch(() => null)
     const left = db ? waitingOnNothing(db.items, true) : []
-    const stuck = db ? stuckOnDeclined(db.items) : []
-    if (!left.length && !stuck.length) return r
-    return { ...r, block: [left.length ? stopText(left) : '', stuck.length && db ? declinedText(stuck, db.items) : ''].filter(Boolean).join('\n\n') }
+    if (!left.length) return r
+    return { ...r, block: stopText(left) }
   })
 
   // Pane changes Claude has not heard of, and any #T3 the prompt names, ride
@@ -1090,8 +1022,6 @@ export const register: Register = (on, options: PluginOptions) => {
     if (notes.length) {
       context.push(`To-do pane: the person changed these since you last looked (act on them):\n${notes.map(n => `- ${n}`).join('\n')}`)
     }
-    const news = await approvalNews($).catch(() => '')
-    if (news) context.push(news)
     const db = (await read($, board)).db
     const wanted = [...new Set([...e.text.matchAll(REF)].map(m => (m[1] ?? '').toUpperCase()))]
     const found = db ? wanted.map(id => find(db.items, id)).filter((i): i is Item => !!i) : []
@@ -1259,7 +1189,6 @@ export const register: Register = (on, options: PluginOptions) => {
       const list = []
       if (isOpen(i) && i.section === 'user' && i.kind === 'approval') {
         list.push(<Button key={`ok:${i.id}`} label="OK" hotkey="o" variant="primary" onPress={() => act($, i.id, 'approve')} />)
-        list.push(<Button key={`always:${i.id}`} label="Yes, always" hotkey="a" onPress={() => grantAlways($, i.id)} />)
       }
       if (isOpen(i) && i.section === 'user' && i.kind === 'choice') {
         const keys = optionKeys(i)
@@ -1269,9 +1198,6 @@ export const register: Register = (on, options: PluginOptions) => {
       }
       if (isOpen(i) && i.section === 'user' && !asks(i)) {
         list.push(<Button key={`done:${i.id}`} label="Done" hotkey="x" variant="primary" onPress={() => act($, i.id, 'done')} />)
-      }
-      if (isOpen(i) && i.section === 'user') {
-        list.push(<Button key={`no:${i.id}`} label="Won't do" hotkey="w" onPress={() => act($, i.id, 'decline')} />)
       }
       if (isOpen(i) && i.section === 'external') {
         list.push(<Button key={`res:${i.id}`} label="Resolved" hotkey="x" onPress={() => act($, i.id, 'resolve')} />)
@@ -1329,11 +1255,6 @@ export const register: Register = (on, options: PluginOptions) => {
               </Box>
             ) : null}
             {i.choice ? <Text color="success" wrap="wrap">You chose: {i.choice}</Text> : null}
-            {isOpen(i) && i.section === 'user' && i.kind === 'approval' ? (
-              <Text dimColor wrap="wrap">Yes, always also pre-approves, in every chat from now on: {alwaysText(i)}</Text>
-            ) : null}
-            {i.granted ? <Text color="success" wrap="wrap">You pre-approved this kind of action as {i.granted}</Text> : null}
-            {declined(i) ? <Text color="error" wrap="wrap">You won't do this: Claude finds another way, or drops what depends on it.</Text> : null}
             {i.why ? <Text dimColor wrap="wrap">Why: {i.why}</Text> : null}
             {i.decision === 'discuss' ? <Text color="suggestion">You asked to discuss this; Claude is revising or answering.</Text> : null}
             {c.total ? <Text bold>Success criteria {c.pass}/{c.total}</Text> : null}
@@ -1347,7 +1268,7 @@ export const register: Register = (on, options: PluginOptions) => {
             ))}
             {by.map(o => (
               <Text key={`b:${i.id}:${o.id}`} color={isHeld(i, items) ? 'inactive' : 'error'} wrap="wrap">
-                {isHeld(i, items) ? 'Waits for' : 'Blocked by'} {o.id} {o.title}{declined(o) ? " (you won't do it)" : o.who ? ` (${o.who})` : o.section === 'user' ? ' (you)' : ''}
+                {isHeld(i, items) ? 'Waits for' : 'Blocked by'} {o.id} {o.title}{o.who ? ` (${o.who})` : o.section === 'user' ? ' (you)' : ''}
               </Text>
             ))}
             {holds.map(o => (
@@ -1400,8 +1321,6 @@ export const register: Register = (on, options: PluginOptions) => {
             <Text color={st.color} bold={picked}>{pad}{picked ? '▾' : ' '}{st.mark} {i.id} {i.title}</Text>
             {c.total ? <Text color={c.fail ? 'error' : c.pass === c.total ? 'success' : 'subtle'}> {c.pass}/{c.total}</Text> : ''}
             {i.choice ? <Text color="success"> → {i.choice}</Text> : ''}
-            {i.granted ? <Text color="success"> → always ({i.granted})</Text> : ''}
-            {declined(i) ? <Text color="error"> ✗ won't do</Text> : ''}
             {stale ? <Text color="warning"> stale {ago(i.updated, nowMs)}</Text> : ''}
             {idle.has(i.id) ? <Text color="warning"> waits on nothing</Text> : ''}
           </Button>
@@ -1568,25 +1487,19 @@ export const register: Register = (on, options: PluginOptions) => {
           ...done.slice(0, 15).map(i => row(i)),
           ...(done.length > 15 ? [<Text key="more" dimColor>  {done.length - 15} older</Text>] : []),
         ], done.length) : null}
-        {g.rules.length || g.approvals.length ? section('guidance', '9', 'Your guidance and pre-approvals (all chats)', 'inactive', () => [
-          ...g.rules.map(r => (
+        {g.rules.length ? section('guidance', '9', 'Your guidance (all chats)', 'inactive', () =>
+          g.rules.map(r => (
             <Text key={`g:${r.id}`} dimColor wrap="wrap">  {r.id} {r.text}</Text>
           )),
-          ...g.approvals.map(a => (
-            <Box key={`pa:${a.id}`} flexWrap="wrap">
-              <Text color="success" wrap="wrap">  {a.id} {a.text} </Text>
-              <Button key={`revoke:${a.id}`} label="Revoke" dimColor onPress={() => revoke($, a.id)} />
-            </Box>
-          )),
-        ], g.rules.length + g.approvals.length) : null}
+        g.rules.length) : null}
         <Box marginTop={1} flexWrap="wrap">
           <Button key="next" plain dimColor hotkey="n" label="next" onPress={() => step(1)} />
           <Text dimColor>  </Text>
           <Button key="prev" plain dimColor hotkey="p" label="prev" onPress={() => step(-1)} />
           <Text dimColor wrap="wrap">
             {picking.size
-              ? `  · ${[...picking].map(([o, k]) => `${k} ${o}`).join(' · ')} · w won't do · d discuss · y copy`
-              : "  · o OK · a always · w won't do · d discuss · y copy · x done · m move here · 1-9 i fold · #T3 #I3 in a prompt"}
+              ? `  · ${[...picking].map(([o, k]) => `${k} ${o}`).join(' · ')} · d discuss · y copy`
+              : '  · o OK · d discuss · y copy · x done · m move here · 1-9 i fold · #T3 #I3 in a prompt'}
           </Text>
         </Box>
       </Box>

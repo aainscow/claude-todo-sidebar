@@ -143,11 +143,25 @@ export function find(items: readonly Item[], id: string): Item | undefined {
   return items.find(i => i.id === id)
 }
 
+export const declined = (i: Item) => i.decision === 'declined'
+
+/** What it still waits on: open items, and ones the person won't do, which hold it until Claude replans. */
 export function openBlockers(item: Item, items: readonly Item[]): Item[] {
   return (item.blockedBy ?? [])
     .map(id => find(items, id))
-    .filter((b): b is Item => b !== undefined && isOpen(b))
+    .filter((b): b is Item => b !== undefined && (isOpen(b) || declined(b)))
 }
+
+/** Open items that still name, in blockedBy, something the person won't do. */
+export function stuckOnDeclined(items: readonly Item[]): Item[] {
+  return items.filter(i => isOpen(i) && (i.blockedBy ?? []).some(id => {
+    const b = find(items, id)
+    return !!b && declined(b)
+  }))
+}
+
+/** What Yes, always pre-approves for an approval: Claude's wording, else its title. */
+export const alwaysText = (i: Item) => i.always?.trim() || i.title
 
 function stopped(item: Item, items: readonly Item[]): boolean {
   return isOpen(item) && (item.status === 'blocked' || openBlockers(item, items).length > 0)
@@ -248,6 +262,7 @@ function shortUrl(url: string): string {
 }
 
 const statusWord = (i: Item, items: readonly Item[]): string => {
+  if (declined(i)) return "dropped: the person won't do it"
   if (asks(i) && isOpen(i)) {
     return i.decision === 'discuss' ? 'discussing' : i.kind === 'choice' ? 'awaiting a choice' : 'awaiting OK'
   }
@@ -264,7 +279,7 @@ export function line(i: Item, items: readonly Item[]): string {
   if (i.choice) parts.push(`chose "${i.choice}"`)
   else if (i.options?.length && isOpen(i)) parts.push(`options: ${i.options.join(' | ')}`)
   const by = openBlockers(i, items)
-  if (by.length) parts.push(`${isHeld(i, items) ? 'waiting for' : 'blocked by'} ${by.map(b => b.id).join(',')}`)
+  if (by.length) parts.push(`${isHeld(i, items) ? 'waiting for' : 'blocked by'} ${by.map(b => (declined(b) ? `${b.id} (won't do)` : b.id)).join(',')}`)
   if (i.who) parts.push(`who: ${i.who}`)
   if (i.parent) parts.push(`under ${i.parent}`)
   if (i.progress && isOpen(i)) parts.push(`now: ${i.progress}`)
@@ -280,7 +295,8 @@ export function describe(i: Item, items: readonly Item[]): string {
   if (i.body) out.push(`body (${i.kind === 'choice' ? 'the question and what each option means' : 'what is being approved'}):\n${i.body}`)
   if (i.options?.length) out.push(`options (buttons): ${i.options.join(' | ')}`)
   if (i.why) out.push(`why: ${i.why}`)
-  if (i.decision) out.push(`decision: ${i.decision}${i.choice ? ` "${i.choice}"` : ''}`)
+  if (i.always && i.kind === 'approval') out.push(`Yes, always would pre-approve: ${i.always}`)
+  if (i.decision) out.push(`decision: ${i.decision}${i.choice ? ` "${i.choice}"` : ''}${i.granted ? ` and pre-approved as ${i.granted}` : ''}`)
   if (i.criteria?.length) {
     out.push('criteria:')
     i.criteria.forEach((c, n) =>
@@ -291,7 +307,7 @@ export function describe(i: Item, items: readonly Item[]): string {
     out.push('refs: ' + i.refs.map(r => `${r.label}${r.url && r.url !== r.label ? ` <${r.url}>` : ''}${r.path && r.path !== r.label ? ` (${r.path})` : ''}`).join('; '))
   }
   const by = openBlockers(i, items)
-  if (by.length) out.push('waits on: ' + by.map(b => `${b.id} ${b.title}`).join('; '))
+  if (by.length) out.push('waits on: ' + by.map(b => `${b.id} ${b.title}${declined(b) ? " (the person won't do it: find another way, or drop this)" : ''}`).join('; '))
   const holds = blocks(i, items)
   if (holds.length) out.push('holds up: ' + holds.map(b => `${b.id} ${b.title}`).join('; '))
   const kids = items.filter(o => o.parent === i.id)
@@ -411,9 +427,13 @@ export function addItems(src: Db, inputs: readonly Input[], now: string, shared:
       created: now,
       updated: now,
     }
-    for (const f of ['detail', 'body', 'why', 'who', 'progress'] as const) {
+    for (const f of ['detail', 'body', 'why', 'who', 'progress', 'always'] as const) {
       const v = str(input[f])
       if (v) item[f] = v
+    }
+    if (item.always && kind !== 'approval') {
+      out.warnings.push(`${item.id}: always is for an approval; dropped`)
+      delete item.always
     }
     if (opts.list) item.options = opts.list
     const parent = ids([input.parent])?.[0]
@@ -570,7 +590,7 @@ export function updateItems(
     }
     const notes: string[] = []
     const before = i.status
-    for (const f of ['title', 'detail', 'why', 'who', 'progress'] as const) {
+    for (const f of ['title', 'detail', 'why', 'who', 'progress', 'always'] as const) {
       const v = str(input[f])
       if (v === undefined) continue
       if (v === '') delete i[f]
@@ -609,6 +629,7 @@ export function updateItems(
       delete i.options
       delete i.choice
     }
+    if (i.kind !== 'approval') delete i.always
     if (input.parent !== undefined) {
       const p = ids([input.parent])?.[0]
       if (p) i.parent = p
@@ -673,7 +694,7 @@ export function updateItems(
           out.warnings.push(`${id} done with no success criteria`)
         }
         if (status === 'done' && unmet.length) notes.push(`done with ${unmet.length} criteria unmet (forced)`)
-        if (asks(i) && status === 'todo') {
+        if ((asks(i) || declined(i)) && isOpen(i)) {
           delete i.decision
           delete i.choice
         }
@@ -693,7 +714,7 @@ export function updateItems(
   return finish(src, out, now)
 }
 
-export type UserAct = 'approve' | 'choose' | 'discuss' | 'done' | 'resolve' | 'reopen'
+export type UserAct = 'approve' | 'always' | 'choose' | 'decline' | 'discuss' | 'done' | 'resolve' | 'reopen'
 
 /** What the person did in the pane, recorded for Claude to hear of. */
 export function userAct(src: Db, id: string, act: UserAct, now: string, text = ''): Db {
@@ -705,6 +726,19 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
     i.decision = 'approved'
     i.status = 'done'
     note = 'approved (OK)'
+  } else if (act === 'always') {
+    // text: the pre-approval's id, already recorded in the shared guidance.
+    if (i.kind !== 'approval' || !text) return src
+    i.decision = 'approved'
+    i.granted = text
+    i.status = 'done'
+    note = `approved (Yes, always), and pre-approved actions of this kind in every chat from now on as ${text}: "${alwaysText(i)}"`
+  } else if (act === 'decline') {
+    if (i.section !== 'user' || !isOpen(i)) return src
+    i.decision = 'declined'
+    delete i.choice
+    i.status = 'dropped'
+    note = "won't do this (Won't do)"
   } else if (act === 'choose') {
     if (!i.options?.includes(text)) return src
     i.decision = 'chosen'
@@ -724,6 +758,7 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
     i.status = statusFor(i.section)
     delete i.decision
     delete i.choice
+    delete i.granted
     note = 'reopened it'
   }
   stamp(i, now, 'user', note)
@@ -746,6 +781,11 @@ export function takeUnseen(src: Db): { db: Db; notes: string[] } {
           o => isOpen(o) && (o.blockedBy ?? []).includes(i.id) && openBlockers(o, db.items).length === 0,
         )
     const unblocks = freed.length ? ` (${freed.map(f => f.id).join(', ')} no longer blocked)` : ''
+    if (declined(i)) {
+      const stuck = db.items.filter(o => isOpen(o) && (o.blockedBy ?? []).includes(i.id))
+      return `#${i.id} ${i.title}: ${i.unseen}. Find another way to do what depended on it without it, or drop what ` +
+        `depends on it; either way take ${i.id} out of their blockedBy${stuck.length ? ` (${stuck.map(o => o.id).join(', ')} still name it)` : ''}. Don't ask for the same thing again.`
+    }
     return `#${i.id} ${i.title}: ${i.unseen}${unblocks}`
   })
   for (const i of db.items) {

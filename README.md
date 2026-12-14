@@ -4,10 +4,14 @@ A Claude Code plugin that gives every chat the same to-do sidebar, kept by Claud
 
 1. **Claude**: Claude's own tasks. Each task has success criteria (checked off with evidence), refs to designs, plans, PRs, trackers and files, a "now" progress line, subtasks and a log.
 2. **You**: what Claude needs from you. **Approvals** show the exact text or action. You press **OK**, or press **Discuss** and type a comment. **Choices** ask you to pick one of a few options: the body says what each option means, and each option is a short button (`A` / `B` / `C`, or a word or two). **Actions** are things only you can do, which you mark **Done**.
+   * **Yes, always** on an approval approves it and pre-approves that kind of action from now on, in every chat (below).
+   * **Won't do** on an approval, choice or action says you won't do or allow it. The item is dropped, and the tasks that wait on it stay red until Claude finds another way without it or drops them. Claude is stopped once from ending a turn while any still wait on it, and won't ask for the same thing again in other words.
 3. **Waiting for**: what Claude is waiting for that should arrive by itself, such as a CI or test run, a build, or a review in progress. Items are grouped by who or what they wait on, and you can mark one **Arrived**.
 4. **External blockers**: something a human has to chase up, such as a VPN or a system that is down, missing permissions or access, or a wait that has stalled. These are always red, and you can mark one **Resolved**.
 
 **Inbox**: one list shared by every chat, shown in every chat's sidebar, for things that should outlive the chat they came up in. Say "remind me", "park this", "later" or "don't let me forget" and Claude puts it in the Inbox (below) instead of this chat's list.
+
+**Pre-approvals**: each approval says what kind of action **Yes, always** would pre-approve (Claude words it as narrowly as fits, for example "push the todo plugin's main branch to its GitHub repo"). Press it and that kind is recorded as `P1`, `P2`, ... in the shared guidance file on this machine, not in Claude's memory. Every chat is told of it, including chats already running, and does such actions without asking, naming the `P<n>` that covered it. They are listed in the guidance section at the bottom of the pane, each with a **Revoke** button; `todo.py guidance rm P2` revokes one from a shell. Only your press grants one: no tool Claude calls and no `todo.py` command can add or widen one.
 
 A chat can add **custom sections** of its own (follow-ups, ideas, review drafts). Sections that every chat should have can be defined once in the shared guidance (below).
 
@@ -64,15 +68,15 @@ Answer `y` to add the marketplace, then pick the user scope so every chat loads 
 |---|---|---|
 | Show or hide the sidebar | the pane's close mark; the **To-do** button in the band above the prompt | `/todo` (toggles), `/todo hide`; `t` on the band |
 | Focus the sidebar | click it | `ctrl+x tab` (Esc gives the keys back) |
-| Collapse the whole pane to a summary | `[–]` / `[+]` | `c`, or `/todo compact` |
+| Collapse the whole pane to a summary (this chat only; click a row to open it again) | `[–]` / `[+]` | `c`, or `/todo compact` |
 | Fold a section | click its heading | `1` Claude, `2` You, `i` Inbox, `3` Waiting for, `4` External, `5`-`7` custom sections, `8` Done, `9` Guidance |
 | Move between items, open one | click a row | `n` / `p`, Enter |
-| OK, Discuss, Copy, Done/Arrived/Resolved, Reopen | the buttons under an open item | `o`, `d`, `y`, `x`, `r` |
-| Pick an option of a choice | its button | the first free letter or digit of the option (the footer lists them); `n`, `p`, `d` and `y` keep their meaning |
+| OK, Yes always, Won't do, Discuss, Copy, Done/Arrived/Resolved, Reopen | the buttons under an open item | `o`, `a`, `w`, `d`, `y`, `x`, `r` |
+| Pick an option of a choice | its button | the first free letter or digit of the option (the footer lists them); `n`, `p`, `d`, `w` and `y` keep their meaning |
 | Inbox item: Done, Move here, Approve run, Copy resume command, Copy | the buttons under an open Inbox item | `x`, `m`, `a`, `r`, `y` |
 
 * When the pane is closed, or the terminal is too narrow for it, a one-line band above the prompt shows what Claude is doing, how many items wait on you, and how many are blocked.
-* When you press OK, an option, Done or Resolved, or send a Discuss comment, Claude is told at once: a turn is queued until Claude is idle. Your changes also reach Claude with your next prompt and in every to-do tool result.
+* When you press OK, Yes always, an option, Won't do, Done or Resolved, or send a Discuss comment, Claude is told at once: a turn is queued until Claude is idle. Your changes also reach Claude with your next prompt and in every to-do tool result.
 * Typing `#T3` (or `#I3` for an Inbox item) in a prompt hands Claude that item's full detail.
 * New approvals raise a toast and a desktop notification.
 
@@ -84,14 +88,14 @@ The plugin adds a short system-prompt section (the protocol, followed by your sh
 * `mcp__todo__get`: the full detail of the items it names.
 * `mcp__todo__add`: adds items, including choices (`options`), with `blocks` to link a new approval or blocker to the tasks that wait on it.
 * `mcp__todo__update`: changes status, progress, notes, criteria checks with evidence, blockers and refs, moves items between sections, and sets the list's title, goal and custom sections.
-* `mcp__todo__guidance`: reads or changes the shared guidance and the sections every chat has.
+* `mcp__todo__guidance`: reads or changes the shared guidance and the sections every chat has, and revokes a pre-approval when you ask (it cannot add one).
 * `mcp__todo__inbox_add`: adds reminders or later work to the shared Inbox; `park` moves this chat's items there.
 * `mcp__todo__inbox_list`: the Inbox, one line per item, or the full detail of the items it names.
 * `mcp__todo__inbox_update`: marks Inbox items done, dropped or reopened, edits them, and `take` moves them into this chat. It cannot approve a run.
 
 ## Data
 
-The shared guidance is in `<data folder>/shared/guidance.json`, and the Inbox in `<data folder>/shared/inbox.json`.
+The shared guidance, with the pre-approvals, is in `<data folder>/shared/guidance.json`, and the Inbox in `<data folder>/shared/inbox.json`.
 
 The data is one file per chat: `$CLAUDE_TODO_DIR/<session-id>.json`. Without that variable it goes in the `dataDir` option, which defaults to `~/.claude/todo`. `/todo path` prints this chat's file.
 

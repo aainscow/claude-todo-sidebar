@@ -1333,10 +1333,13 @@ export const register: Register = (on, options: PluginOptions) => {
       return list
     }
 
-    // An open item's text box is the edit field itself. The box is a shaded
-    // block, flush left with no border: a mouse selection copies what is drawn
-    // on its rows, so a border or an indent would land in the pasted text.
+    // An open item's text box is the edit field itself, as tall as its text (the
+    // window caps it; past that it scrolls within). The box is a shaded block,
+    // flush left with no border: a mouse selection copies what is drawn on its
+    // rows, so a border or an indent would land in the pasted text.
     const inPlace = (i: Item) => isOpen(i) && !!i.body
+    const cols = Math.max(20, e.props.bodyColumns || 70)
+    const rowsFor = (t: string) => t.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / cols)), 0)
 
     const detail = (i: Item) => {
       const by = openBlockers(i, items)
@@ -1352,7 +1355,7 @@ export const register: Register = (on, options: PluginOptions) => {
             {i.body ? (
               <Text>
                 <Text bold>{i.kind === 'approval' ? 'To approve:' : i.kind === 'choice' ? 'Choose:' : 'Text:'}</Text>
-                {inPlace(i) ? <Text dimColor>  edit it below; Enter saves and Claude reviews it</Text> : ''}
+                {inPlace(i) ? <Text dimColor>  edit it below (click in to scroll); Enter saves and Claude reviews it</Text> : ''}
               </Text>
             ) : null}
           </Box>
@@ -1361,8 +1364,8 @@ export const register: Register = (on, options: PluginOptions) => {
               {inPlace(i) ? (
                 <Field
                   key={`body:${i.id}`}
-                  rows={Math.min(24, Math.max(2, (i.body ?? '').split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 60)), 0) + 1))}
-                  value={i.body ?? ''}
+                  rows={rowsFor(i.body) + 1}
+                  value={i.body}
                   submitLabel="save"
                   onSubmit={text => edit($, i.id, text)}
                 />

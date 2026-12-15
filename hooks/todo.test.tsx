@@ -653,3 +653,15 @@ test("an open item's text is edited in place, flush left; a saved edit goes to C
   expect((await after.find({ type: 'Text', text: /^Hi all,$/ }))?.text).toBe('Hi all,')
   await after.unmount()
 })
+
+test("the text box is as tall as its text at the pane's width", async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  const long = ['Hello list,', ...Array.from({ length: 36 }, (_, n) => (n % 3 ? 'short line' : 'x'.repeat(100))), 'Thanks']
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'user', kind: 'approval', title: 'OK to mail the list', body: long.join('\n') }] })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' }) // 60 columns
+  await ui.press({ key: 'row:T1' })
+  // 38 lines, 12 of them two rows wide at 60 columns, and a spare row.
+  expect((await ui.find({ key: 'body:T1' }))?.props.rows).toBe(38 + 12 + 1)
+  await ui.unmount()
+})

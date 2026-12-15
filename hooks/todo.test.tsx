@@ -396,7 +396,7 @@ test('a choice shows a few short options as buttons, and the pick reaches Claude
   const added = await add({
     section: 'user',
     title: 'Which fix for the flake?',
-    body: 'A: revert 1234. B: raise the timeout. C: skip the test.',
+    detail: 'A: revert 1234. B: raise the timeout. C: skip the test.',
     options: ['A', 'B', 'C'],
     blocks: ['T1'],
   })
@@ -407,7 +407,8 @@ test('a choice shows a few short options as buttons, and the pick reaches Claude
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /T1 Fix the flake/ }))?.props.color).toBe('error')
   await ui.press({ key: 'row:T2' })
-  expect((await ui.find({ type: 'Text', text: /Choose:/ }))?.text).toContain('Choose:')
+  expect((await ui.find({ type: 'Text', text: /A: revert 1234/ }))?.text).toContain('C: skip the test')
+  expect(await ui.find({ key: 'body:T2' })).toBeUndefined() // a question is no text to post: no edit box
   expect(await ui.find({ key: 'ok:T2' })).toBeUndefined()
   expect((await ui.find({ key: 'opt:T2:2' }))?.props.hotkey).toBe('c')
   expect((await ui.find({ key: 'compact' }))?.props.hotkey).toBeUndefined()
@@ -664,4 +665,27 @@ test("the text box is as tall as its text at the pane's width", async ($, on) =>
   // 38 lines, 12 of them two rows wide at 60 columns, and a spare row.
   expect((await ui.find({ key: 'body:T1' }))?.props.rows).toBe(38 + 12 + 1)
   await ui.unmount()
+})
+
+test('body is only word-for-word text; what Claude will do is detail, and revising it asks again', async ($, on) => {
+  const w = world(on)
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  const p = await protocol($)
+  expect(p).toContain('body is only for text that goes out word for word')
+  expect(p).toContain('saying in detail exactly what you will do')
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'user', kind: 'approval', title: 'OK to push', detail: 'git push origin main' }] })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row:T1' })
+  expect(await ui.find({ key: 'body:T1' })).toBeUndefined()
+  await ui.press({ key: 'disc:T1' })
+  await ui.input({ key: 'say:T1', text: 'push to the fork instead' })
+  await ui.press({ key: 'edit:T1' }) // no text to post: Edit opens the detail
+  expect((await ui.find({ key: 'text:T1' }))?.props.value).toBe('git push origin main')
+  await ui.unmount()
+  expect(w.db().items[0].decision).toBe('discuss')
+  const r = text(await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T1', detail: 'git push fork main' }] }))
+  expect(r).not.toContain('no detail')
+  expect(w.db().items[0].decision).toBeUndefined()
+  expect(JSON.stringify(w.db().items[0].log)).toContain('revised; asks again')
 })

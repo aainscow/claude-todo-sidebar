@@ -61,7 +61,7 @@ export function optionsOf(v: unknown): { list?: string[]; error?: string } {
   if (long.length) {
     return {
       error: `option ${long.map(x => JSON.stringify(x)).join(', ')} longer than ${MAX_OPTION_LEN} characters: ` +
-        'keep the button short (A / B / C works) and say what each means in body',
+        'keep the button short (A / B / C works) and say what each means in detail',
     }
   }
   const seen = new Set<string>()
@@ -292,7 +292,7 @@ const MARK: Record<CheckState, string> = { pass: '[x]', fail: '[FAIL]', todo: '[
 export function describe(i: Item, items: readonly Item[]): string {
   const out = [line(i, items)]
   if (i.detail) out.push(`detail: ${i.detail}`)
-  if (i.body) out.push(`body (${i.kind === 'choice' ? 'the question and what each option means' : 'what is being approved'}):\n${i.body}`)
+  if (i.body) out.push(`body (text to post or paste word for word; the person may edit it in the pane):\n${i.body}`)
   if (i.options?.length) out.push(`options (buttons): ${i.options.join(' | ')}`)
   if (i.why) out.push(`why: ${i.why}`)
   if (i.always && i.kind === 'approval') out.push(`Yes, always would pre-approve: ${i.always}`)
@@ -481,11 +481,11 @@ function lint(i: Item, items: readonly Item[]): string[] {
   if (i.section === 'claude' && !i.criteria?.length) {
     w.push(`${i.id} has no success criteria: add some (addCriteria) so done can be checked`)
   }
-  if (i.section === 'user' && i.kind === 'approval' && !i.body) {
-    w.push(`${i.id} is an approval with no body: put the exact text or action being approved in body`)
+  if (i.section === 'user' && i.kind === 'approval' && !i.detail && !i.body) {
+    w.push(`${i.id} is an approval with no detail: say in detail exactly what you will do (and in body any text you will post word for word)`)
   }
-  if (i.kind === 'choice' && !i.body) {
-    w.push(`${i.id} is a choice with no body: put the question and what each option means in body`)
+  if (i.kind === 'choice' && !i.detail && !i.body) {
+    w.push(`${i.id} is a choice with no detail: put the question and what each option means in detail`)
   }
   if (i.kind === 'choice' && !i.options?.length) {
     w.push(`${i.id} is a choice with no options: give it 2 to ${MAX_OPTIONS} short labels in options`)
@@ -590,6 +590,7 @@ export function updateItems(
     }
     const notes: string[] = []
     const before = i.status
+    const asked = { detail: i.detail, body: i.body }
     for (const f of ['title', 'detail', 'why', 'who', 'progress', 'always'] as const) {
       const v = str(input[f])
       if (v === undefined) continue
@@ -597,10 +598,8 @@ export function updateItems(
       else i[f] = v
     }
     const body = str(input.body)
-    if (body !== undefined && body !== i.body) {
-      i.body = body || undefined
-      if (asks(i)) askAgain(i, notes, 'revised')
-    }
+    if (body !== undefined && body !== i.body) i.body = body || undefined
+    if (asks(i) && (i.detail !== asked.detail || i.body !== asked.body)) askAgain(i, notes, 'revised')
     if (input.section !== undefined) {
       const section = sectionOf(db, input.section, shared)
       if (!section) {
@@ -716,8 +715,8 @@ export function updateItems(
 
 export type UserAct = 'approve' | 'always' | 'choose' | 'decline' | 'discuss' | 'done' | 'edit' | 'resolve' | 'reopen'
 
-/** The text Edit changes: the body of what Claude asks the person, else the detail. */
-export const editField = (i: Item): 'body' | 'detail' => (i.section === 'user' || i.body !== undefined ? 'body' : 'detail')
+/** The text Edit changes: the word-for-word text when there is one, else the detail. */
+export const editField = (i: Item): 'body' | 'detail' => (i.body !== undefined ? 'body' : 'detail')
 
 /** What the person did in the pane, recorded for Claude to hear of. */
 export function userAct(src: Db, id: string, act: UserAct, now: string, text = ''): Db {

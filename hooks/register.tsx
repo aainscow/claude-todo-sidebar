@@ -80,13 +80,14 @@ const inbox = atom({ plugin: 'todo', key: 'inbox' } as const, emptyInbox() as In
 
 export const PROTOCOL = `# To-do pane (plugin "todo")
 The person sees a to-do sidebar beside this chat. It is kept in a per-chat file, not in this transcript, and you maintain it with mcp__todo__list, mcp__todo__get, mcp__todo__add and mcp__todo__update (use these, not any built-in todo tool). It is your plan, your status report to the person and your honesty check, so update it in the same turn as the work:
-- Sections: "claude" for your own work. "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), with the exact text or action in body and why; kind "choice" when they must pick between alternatives (below); kind "action" for things only they can do. "waiting" for what you are waiting for that should arrive by itself (a CI or test run, a build, a review in progress, a background job), with who or what it is. "external" only for a blocker a human has to chase up (a VPN or system down, missing permissions or access, a run or reviewer that has stalled), with who naming the person or system; move a wait there once it stalls.
-- To have the person pick between alternatives, add a user item of kind "choice" with options: 2 to 4 short button labels (at most 16 characters each: A / B / C, or a word or two), and put the question and what each option means in body. The pane shows one button per option, and their pick reaches you like an OK. Fewer options are better: offer only the real alternatives, not every variation. Ask one question per item: several separate requests, added together or one after another as the answers come in, usually work better than one item packed with many questions.
+- Sections: "claude" for your own work. "user" for what the person must do: kind "approval" for anything you need their OK on (text to post, a push, a PR or tracker, a deletion, spending), saying in detail exactly what you will do (the command or action) and why; kind "choice" when they must pick between alternatives (below); kind "action" for things only they can do. "waiting" for what you are waiting for that should arrive by itself (a CI or test run, a build, a review in progress, a background job), with who or what it is. "external" only for a blocker a human has to chase up (a VPN or system down, missing permissions or access, a run or reviewer that has stalled), with who naming the person or system; move a wait there once it stalls.
+- To have the person pick between alternatives, add a user item of kind "choice" with options: 2 to 4 short button labels (at most 16 characters each: A / B / C, or a word or two), and put the question and what each option means in detail. The pane shows one button per option, and their pick reaches you like an OK. Fewer options are better: offer only the real alternatives, not every variation. Ask one question per item: several separate requests, added together or one after another as the answers come in, usually work better than one item packed with many questions.
 - Custom sections: when a group of items fits none of these (follow-ups, ideas, things to tell someone), add a section with mcp__todo__update top-level sections [{id, title, description}] and put items in it by its id. Don't make a section for a single item.
 - Give every claude task concrete, checkable success criteria and refs to the designs, plans, PRs, trackers and files it rests on. Check each criterion with evidence as you verify it. A task is only done when every criterion passes; otherwise say what is left, or drop it with a reason.
 - Never leave a claude task you are not working on waiting on nothing: the person should never have to tell you to go and do something you put aside. "It would take too long" or "later" is not a reason by itself: if you think a task is too long or too big to do now, add a user approval asking whether to spend that time and put it in the task's blockedBy. Queue plan steps by putting the step before in blockedBy (queued and waiting tasks show grey). Tasks that wait on nothing are flagged to the person, and you are stopped once from ending a turn while any are open: do them, give each what it waits on, or drop it with a reason.
 - Keep exactly one task "doing" while you work, with progress saying what you are on now; log notable steps with note.
 - When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red; a task held only by waiting items (healthy, on their way) shows grey, so don't set its status to blocked. If a wait stalls, move it to external (or set it blocked) and the tasks behind it turn red. Do not ask for approval only in chat: add the approval, then wait for it.
+- body is only for text that goes out word for word: what you will post as written (a tracker or PR update, a mailing-list reply) or what the person will paste themselves (into Slack, say). The pane shows it in a box they can edit and copy. Everything else, such as what you will do, commands, plans, steps and questions, goes in detail, never in body.
 - The person answers in the pane (OK, Yes always, one of a choice's options, Won't do, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals and choices; for Discuss, answer their comment and revise body or options if needed (which asks again).
 - Won't do on an approval, a choice or an action means the person will not do or allow it. The item is dropped, and the tasks that name it in blockedBy stay red until you replan: find another way to reach the goal without it, or drop what depends on it, and either way take it out of their blockedBy. Don't ask for the same thing again in other words; if you think they should reconsider, say why in chat.
 - The person can edit an item's text in the pane (the text box of what you ask them, or a task's detail). An edit comes to you for review: read their version and say in chat what you think; change the text only to fix a real mistake, and say what you changed. Otherwise their version stands: use it exactly as written (post or send that text once approved), and don't put your wording back.
@@ -101,10 +102,15 @@ const ITEM_SCHEMA = {
   kind: { type: 'string', enum: ['task', 'approval', 'choice', 'action', 'wait', 'blocker', 'note'] },
   title: { type: 'string', description: 'One line' },
   status: { type: 'string', enum: ['todo', 'doing', 'waiting', 'blocked', 'done', 'dropped'] },
-  detail: { type: 'string' },
+  detail: {
+    type: 'string',
+    description: 'What it is about. Approval: exactly what you will do (the command or action). Choice: the question and what each option means',
+  },
   body: {
     type: 'string',
-    description: 'Approval: the exact text or action the person approves. Choice: the question and what each option means',
+    description:
+      'Only text that goes out word for word: what you will post as written (a tracker or PR update, a mail) or what the ' +
+      'person will paste (into Slack, say). Shown as a box they can edit and copy. Never plans, commands or questions: those go in detail',
   },
   options: {
     type: 'array',
@@ -163,9 +169,9 @@ const TOOLS = [
     description:
       'Add items to the to-do sidebar; returns their ids. section claude: your own work, with criteria ' +
       '(success criteria, each a checkable statement) and refs. section user: kind approval (the person ' +
-      'presses OK on body, the exact text or action, or discusses it) or kind action (something only they ' +
+      'presses OK on what detail says you will do, and on body, any text you will post word for word, or discusses it) or kind action (something only they ' +
       'can do) or kind choice (the person picks one of options: 2 to 4 short button labels, at most 16 ' +
-      'characters each, such as A/B/C, with the question and what each option means in body; fewer options ' +
+      'characters each, such as A/B/C, with the question and what each option means in detail; fewer options ' +
       'are better, and one question per item). section waiting: something on its way by itself (CI, a test run, a review), with who. section ' +
       'external: a blocker a human has to chase up (a system down, permissions), with who. A custom section ' +
       'takes its id (create it first with update sections). blocks lists existing ids that now ' +
@@ -198,7 +204,7 @@ const TOOLS = [
       'evidence}]. A claude task cannot be marked done while any criterion is not pass, unless force: true ' +
       'with a note saying why. A claude task can only be waiting or blocked while blockedBy names an open item. ' +
       'blockedBy (replaces), addBlockedBy, removeBlockedBy; refs (replaces), addRefs. ' +
-      "Changing an approval's or choice's body, or a choice's options, asks the person again. " +
+      "Changing an approval's or choice's detail or body, or a choice's options, asks the person again. " +
       'options (replaces) makes a user item a choice. remove: true deletes an item made by mistake ' +
       '(otherwise prefer dropped); section moves an item. Top-level title and goal name the list and the ' +
       'chat\'s goal; top-level sections [{id, title, description, remove}] adds, renames or removes custom ' +
@@ -1354,7 +1360,7 @@ export const register: Register = (on, options: PluginOptions) => {
             {i.detail ? <Text wrap="wrap">{i.detail}</Text> : null}
             {i.body ? (
               <Text>
-                <Text bold>{i.kind === 'approval' ? 'To approve:' : i.kind === 'choice' ? 'Choose:' : 'Text:'}</Text>
+                <Text bold>Text:</Text>
                 {inPlace(i) ? <Text dimColor>  edit it below (click in to scroll); Enter saves and Claude reviews it</Text> : ''}
               </Text>
             ) : null}

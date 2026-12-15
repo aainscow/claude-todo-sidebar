@@ -10,7 +10,7 @@ seconds of a change, and Claude hears of every status change made here.
   todo.py [-s SESSION] set T9 status=done note="CI passed" [--wake]
   todo.py [-s SESSION] add waiting "CI on PR 74028" who=Jenkins [--wake]
   todo.py [-s SESSION] add external "VPN down" who="IT helpdesk"
-  todo.py [-s SESSION] add user "Which fix?" options=A,B body="A: revert. B: patch."
+  todo.py [-s SESSION] add user "Which fix?" options=A,B detail="A: revert. B: patch."
   todo.py guidance                      the guidance every chat follows
   todo.py guidance add "Name the person on anything that waits on a human."
   todo.py guidance rm G2                (or rm P2 to revoke a pre-approval)
@@ -273,7 +273,7 @@ def options_of(text):
         sys.exit(f"options: at most {MAX_OPTIONS}, and fewer is better")
     long = [o for o in opts if len(o) > MAX_OPTION_LEN]
     if long:
-        sys.exit(f"options longer than {MAX_OPTION_LEN} characters: {long}; say what each means in body")
+        sys.exit(f"options longer than {MAX_OPTION_LEN} characters: {long}; say what each means in detail")
     if len({o.lower() for o in opts}) != len(opts):
         sys.exit("options: each label once")
     return opts

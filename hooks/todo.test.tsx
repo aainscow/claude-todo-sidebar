@@ -114,7 +114,7 @@ test('an approval blocks its task in red until the person presses OK, then Claud
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'row:T2' })
-  expect((await ui.find({ type: 'Text', text: /git push -f fork wip/ }))?.text).toContain('git push')
+  expect((await ui.find({ key: 'body:T2' }))?.props.value).toBe('git push -f fork wip')
   await ui.press({ key: 'ok:T2' })
   await ui.unmount()
 
@@ -603,26 +603,29 @@ test('compact view is per chat, its rows open the full view, and a compact saved
   await ui.unmount()
 })
 
-test("Edit changes an item's text in place; Claude is told the person's version, with no turn started for it", async ($, on) => {
+test("an open item's text is edited in place, flush left; a saved edit goes to Claude for review and the item stays open", async ($, on) => {
   const w = world(on)
   on('prompt.compose', () => ({ sections: [] }))
   await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
-  expect(await protocol($)).toContain('Their version replaces yours')
+  expect(await protocol($)).toContain('An edit comes to you for review')
   await $.tool.call({
     tool: 'mcp__todo__add',
     items: [
       { section: 'user', kind: 'approval', title: 'OK to post the tracker update', body: 'Fixed in PR 1.' },
       { section: 'claude', title: 'Draft the reply', criteria: ['drafted'], detail: 'Thanks, will do.' },
       { section: 'user', kind: 'choice', title: 'Which?', body: 'Pick', options: ['Edit it', 'Keep'] },
+      { section: 'user', kind: 'action', title: 'Send the mail', body: 'Hi all,' },
     ],
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'row:T1' })
+  expect((await ui.find({ key: 'body:T1' }))?.props.value).toBe('Fixed in PR 1.')
   expect((await ui.find({ key: 'edit:T1' }))?.props.hotkey).toBe('e')
   await ui.press({ key: 'edit:T1' })
-  expect((await ui.find({ key: 'text:T1' }))?.props.value).toBe('Fixed in PR 1.')
-  await ui.input({ key: 'text:T1', text: 'Fixed in PR 1, backported in PR 2.\nThanks to Bill.' })
-  expect(await ui.find({ key: 'text:T1' })).toBeUndefined()
+  expect(await ui.find({ key: 'text:T1' })).toBeUndefined() // no second field: the box is the field
+  await ui.input({ key: 'body:T1', text: 'Fixed in PR 1, backported in PR 2.\nThanks to Bill.' })
+  expect((await ui.find({ key: 'body:T1' }))?.props.value).toBe('Fixed in PR 1, backported in PR 2.\nThanks to Bill.')
+
   await ui.press({ key: 'row:T2' })
   await ui.press({ key: 'edit:T2' })
   expect((await ui.find({ key: 'text:T2' }))?.props.value).toBe('Thanks, will do.')
@@ -635,9 +638,18 @@ test("Edit changes an item's text in place; Claude is told the person's version,
   expect(w.db().items[0].status).toBe('todo')
   expect(w.db().items[1].log).toHaveLength(1)
   await w.clock.advance(3000)
-  expect(w.prompts).toHaveLength(0)
-  const told = text(await $.tool.call({ tool: 'mcp__todo__list' }))
-  expect(told).toContain('the person edited the text (Edit); their version stands, use it as written')
+  const told = w.prompts[0]?.text ?? ''
+  expect(told).toContain('the person edited the text (Edit); review their version')
+  expect(told).toContain('still waits for their answer')
   expect(told).toContain('backported in PR 2.\nThanks to Bill.')
   expect(told).not.toContain('#T2')
+
+  // A done item's text is plain text, not a field.
+  await $.tool.call({ tool: 'mcp__todo__update', updates: [{ id: 'T4', status: 'done' }] })
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await after.press({ key: 'fold:done' })
+  await after.press({ key: 'row:T4' })
+  expect(await after.find({ key: 'body:T4' })).toBeUndefined()
+  expect((await after.find({ type: 'Text', text: /^Hi all,$/ }))?.text).toBe('Hi all,')
+  await after.unmount()
 })

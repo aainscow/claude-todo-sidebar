@@ -759,7 +759,9 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
     if (next) i[field] = next
     else delete i[field]
     note = `edited the ${field === 'body' ? 'text' : 'detail'} (Edit)`
-    told = `; their version stands, use it as written: """\n${next}\n"""`
+    told =
+      '; review their version and tell them in chat what you think (change it only to fix a real mistake, and say ' +
+      `what you changed); otherwise it stands as written${asks(i) ? ' and still waits for their answer' : ''}: """\n${next}\n"""`
   } else if (act === 'done') {
     i.status = 'done'
     note = i.section === 'waiting' ? 'says it has arrived' : 'marked it done'

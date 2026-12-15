@@ -89,7 +89,7 @@ The person sees a to-do sidebar beside this chat. It is kept in a per-chat file,
 - When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red; a task held only by waiting items (healthy, on their way) shows grey, so don't set its status to blocked. If a wait stalls, move it to external (or set it blocked) and the tasks behind it turn red. Do not ask for approval only in chat: add the approval, then wait for it.
 - The person answers in the pane (OK, Yes always, one of a choice's options, Won't do, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals and choices; for Discuss, answer their comment and revise body or options if needed (which asks again).
 - Won't do on an approval, a choice or an action means the person will not do or allow it. The item is dropped, and the tasks that name it in blockedBy stay red until you replan: find another way to reach the goal without it, or drop what depends on it, and either way take it out of their blockedBy. Don't ask for the same thing again in other words; if you think they should reconsider, say why in chat.
-- The person can edit an item's text in the pane (Edit: the body of what you ask them, or a task's detail). Their version replaces yours: use it exactly as written (post or send that text when the item is approved), and don't put your wording back.
+- The person can edit an item's text in the pane (the text box of what you ask them, or a task's detail). An edit comes to you for review: read their version and say in chat what you think; change the text only to fix a real mistake, and say what you changed. Otherwise their version stands: use it exactly as written (post or send that text once approved), and don't put your wording back.
 - Pre-approvals: with each approval, set always to a short general description of the kind of action it is, as narrow as fits (e.g. "push the todo plugin's main branch to its GitHub repo"). The person may press Yes, always: that approves this one and records the kind as a pre-approval (P<n>) that every chat sees. For an action that clearly falls under a pre-approval, don't add an approval: do it, and name the P<n> in a note or your reply. When unsure, ask as usual. Only the person grants pre-approvals; keep them out of memory.
 - Before ending a turn, make the list match reality: nothing stale in doing, blockers current. After a compaction or when unsure, call mcp__todo__list rather than trusting memory. The person refers to items as #T<n>.
 - The person's general preferences for how this list is used are kept in shared guidance that all of their chats read (below, when there is any), so every chat's list looks the same. When they tell you how they like the list used in general, not only in this chat, record it with mcp__todo__guidance (one short rule each; reword an existing rule rather than adding a near-duplicate) instead of saving it to memory, and tell them the rule's id. Sections every chat should have go there too.
@@ -787,8 +787,7 @@ async function act($: EngineInterface, id: string, kind: UserAct, text = '') {
   $.ui.toast(cfg.autoSubmit ? `#${id}: Claude is told` : `#${id}: Claude hears on your next prompt`)
 }
 
-// An edit alone starts no turn: Claude reads it with the next prompt, OK or
-// to-do call.
+// A saved edit goes to Claude for review; the item stays where it is.
 async function edit($: EngineInterface, id: string, text: string) {
   let changed = false
   await commit($, (d, now) => {
@@ -797,7 +796,9 @@ async function edit($: EngineInterface, id: string, text: string) {
     return next
   })
   await update($, view, v => ({ ...v, editing: null }))
-  $.ui.toast(changed ? `#${id} saved: Claude uses your text` : `#${id} unchanged`)
+  if (!changed) return $.ui.toast(`#${id} unchanged`)
+  queueWake($)
+  $.ui.toast(cfg.autoSubmit ? `#${id} saved: Claude reviews it` : `#${id} saved: Claude reviews it with your next prompt`)
 }
 
 async function show($: EngineInterface, asked: boolean) {
@@ -1308,8 +1309,8 @@ export const register: Register = (on, options: PluginOptions) => {
             label="Edit"
             hotkey="e"
             onPress={async () => {
-              await update($, view, x => ({ ...x, editing: x.editing === i.id ? null : i.id, discussing: null }))
-              void $.ui.focus({ requestId: PANE, key: `text:${i.id}` }).catch(() => undefined)
+              if (!inPlace(i)) await update($, view, x => ({ ...x, editing: x.editing === i.id ? null : i.id, discussing: null }))
+              void $.ui.focus({ requestId: PANE, key: `${inPlace(i) ? 'body' : 'text'}:${i.id}` }).catch(() => undefined)
             }}
           />,
         )
@@ -1332,6 +1333,11 @@ export const register: Register = (on, options: PluginOptions) => {
       return list
     }
 
+    // An open item's text box is the edit field itself. The box is a shaded
+    // block, flush left with no border: a mouse selection copies what is drawn
+    // on its rows, so a border or an indent would land in the pasted text.
+    const inPlace = (i: Item) => isOpen(i) && !!i.body
+
     const detail = (i: Item) => {
       const by = openBlockers(i, items)
       const holds = blocks(i, items)
@@ -1343,12 +1349,29 @@ export const register: Register = (on, options: PluginOptions) => {
           <Box key={`dp:${i.id}`} flexDirection="column" paddingLeft={3}>
             {i.progress && isOpen(i) ? <Text color="suggestion" wrap="wrap">Now: {i.progress}</Text> : null}
             {i.detail ? <Text wrap="wrap">{i.detail}</Text> : null}
-            {i.body ? <Text bold>{i.kind === 'approval' ? 'To approve:' : i.kind === 'choice' ? 'Choose:' : 'Text:'}</Text> : null}
             {i.body ? (
-              <Box borderStyle="round" borderColor={asks(i) ? 'warning' : undefined} paddingX={1}>
-                <Text wrap="wrap">{i.body}</Text>
-              </Box>
+              <Text>
+                <Text bold>{i.kind === 'approval' ? 'To approve:' : i.kind === 'choice' ? 'Choose:' : 'Text:'}</Text>
+                {inPlace(i) ? <Text dimColor>  edit it below; Enter saves and Claude reviews it</Text> : ''}
+              </Text>
             ) : null}
+          </Box>
+          {i.body ? (
+            <Box key={`bb:${i.id}`} flexDirection="column" backgroundColor="subtle">
+              {inPlace(i) ? (
+                <Field
+                  key={`body:${i.id}`}
+                  rows={Math.min(24, Math.max(2, (i.body ?? '').split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 60)), 0) + 1))}
+                  value={i.body ?? ''}
+                  submitLabel="save"
+                  onSubmit={text => edit($, i.id, text)}
+                />
+              ) : (
+                <Text wrap="wrap">{i.body}</Text>
+              )}
+            </Box>
+          ) : null}
+          <Box key={`dq:${i.id}`} flexDirection="column" paddingLeft={3}>
             {i.choice ? <Text color="success" wrap="wrap">You chose: {i.choice}</Text> : null}
             {isOpen(i) && i.section === 'user' && i.kind === 'approval' ? (
               <Text dimColor wrap="wrap">Yes, always also pre-approves, in every chat from now on: {alwaysText(i)}</Text>

@@ -167,6 +167,7 @@ export type Board = {
 export type View = {
   selected: string | null
   discussing: string | null
+  editing?: string | null
   folded: string[]
   compact: boolean
   /** The person closed the pane; the band stands in for it. */

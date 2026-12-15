@@ -7,6 +7,7 @@ import {
   addItems,
   alwaysText,
   asks,
+  editField,
   declined,
   stuckOnDeclined,
   customSections,
@@ -88,6 +89,7 @@ The person sees a to-do sidebar beside this chat. It is kept in a per-chat file,
 - When a task waits on an approval, an action, a wait or an external blocker, put that item's id in the task's blockedBy (or pass blocks when adding it). Blocked items show red; a task held only by waiting items (healthy, on their way) shows grey, so don't set its status to blocked. If a wait stalls, move it to external (or set it blocked) and the tasks behind it turn red. Do not ask for approval only in chat: add the approval, then wait for it.
 - The person answers in the pane (OK, Yes always, one of a choice's options, Won't do, Discuss with a comment, Done, Arrived, Resolved); those answers reach you as context on the next prompt and in tool results. Act on approvals and choices; for Discuss, answer their comment and revise body or options if needed (which asks again).
 - Won't do on an approval, a choice or an action means the person will not do or allow it. The item is dropped, and the tasks that name it in blockedBy stay red until you replan: find another way to reach the goal without it, or drop what depends on it, and either way take it out of their blockedBy. Don't ask for the same thing again in other words; if you think they should reconsider, say why in chat.
+- The person can edit an item's text in the pane (Edit: the body of what you ask them, or a task's detail). Their version replaces yours: use it exactly as written (post or send that text when the item is approved), and don't put your wording back.
 - Pre-approvals: with each approval, set always to a short general description of the kind of action it is, as narrow as fits (e.g. "push the todo plugin's main branch to its GitHub repo"). The person may press Yes, always: that approves this one and records the kind as a pre-approval (P<n>) that every chat sees. For an action that clearly falls under a pre-approval, don't add an approval: do it, and name the P<n> in a note or your reply. When unsure, ask as usual. Only the person grants pre-approvals; keep them out of memory.
 - Before ending a turn, make the list match reality: nothing stale in doing, blockers current. After a compaction or when unsure, call mcp__todo__list rather than trusting memory. The person refers to items as #T<n>.
 - The person's general preferences for how this list is used are kept in shared guidance that all of their chats read (below, when there is any), so every chat's list looks the same. When they tell you how they like the list used in general, not only in this chat, record it with mcp__todo__guidance (one short rule each; reword an existing rule rather than adding a near-duplicate) instead of saving it to memory, and tell them the rule's id. Sections every chat should have go there too.
@@ -403,8 +405,8 @@ function declinedText(stuck: readonly Item[], items: readonly Item[]): string {
 }
 
 // Hotkeys for a choice's buttons: the first free letter or digit of each
-// label. n, p, d, y and w stay with the pane; the rest yield while it is open.
-const KEEP = new Set(['n', 'p', 'd', 'y', 'w'])
+// label. n, p, d, y, w and e stay with the pane; the rest yield while it is open.
+const KEEP = new Set(['n', 'p', 'd', 'y', 'w', 'e'])
 export function optionKeys(i: Item | undefined): Map<string, string> {
   const keys = new Map<string, string>()
   if (!i || i.kind !== 'choice' || !isOpen(i)) return keys
@@ -780,9 +782,22 @@ function queueWake($: EngineInterface) {
 
 async function act($: EngineInterface, id: string, kind: UserAct, text = '') {
   await commit($, (db, now) => userAct(db, id, kind, now, text))
-  await update($, view, v => ({ ...v, discussing: null }))
+  await update($, view, v => ({ ...v, discussing: null, editing: null }))
   queueWake($)
   $.ui.toast(cfg.autoSubmit ? `#${id}: Claude is told` : `#${id}: Claude hears on your next prompt`)
+}
+
+// An edit alone starts no turn: Claude reads it with the next prompt, OK or
+// to-do call.
+async function edit($: EngineInterface, id: string, text: string) {
+  let changed = false
+  await commit($, (d, now) => {
+    const next = userAct(d, id, 'edit', now, text)
+    changed = next !== d
+    return next
+  })
+  await update($, view, v => ({ ...v, editing: null }))
+  $.ui.toast(changed ? `#${id} saved: Claude uses your text` : `#${id} unchanged`)
 }
 
 async function show($: EngineInterface, asked: boolean) {
@@ -1155,7 +1170,7 @@ export const register: Register = (on, options: PluginOptions) => {
     const hk = (k: string) => (k && !taken.has(k) ? k : undefined)
 
     const select = (id: string) =>
-      update($, view, x => ({ ...x, selected: x.selected === id ? null : id, discussing: null }))
+      update($, view, x => ({ ...x, selected: x.selected === id ? null : id, discussing: null, editing: null }))
     const fold = async (key: string) => {
       await update($, view, x => ({
         ...x,
@@ -1164,7 +1179,7 @@ export const register: Register = (on, options: PluginOptions) => {
       await savePrefs($)
     }
     const compact = () => update($, view, x => ({ ...x, compact: !x.compact }))
-    const expand = (id: string) => update($, view, x => ({ ...x, compact: false, selected: id, discussing: null }))
+    const expand = (id: string) => update($, view, x => ({ ...x, compact: false, selected: id, discussing: null, editing: null }))
 
     // Shown only while Claude is on nothing, when it matters.
     const idle = new Set(
@@ -1281,11 +1296,24 @@ export const register: Register = (on, options: PluginOptions) => {
           label="Discuss"
           hotkey="d"
           onPress={async () => {
-            await update($, view, x => ({ ...x, discussing: x.discussing === i.id ? null : i.id }))
+            await update($, view, x => ({ ...x, discussing: x.discussing === i.id ? null : i.id, editing: null }))
             void $.ui.focus({ requestId: PANE, key: `say:${i.id}` }).catch(() => undefined)
           }}
         />,
       )
+      if (isOpen(i)) {
+        list.push(
+          <Button
+            key={`edit:${i.id}`}
+            label="Edit"
+            hotkey="e"
+            onPress={async () => {
+              await update($, view, x => ({ ...x, editing: x.editing === i.id ? null : i.id, discussing: null }))
+              void $.ui.focus({ requestId: PANE, key: `text:${i.id}` }).catch(() => undefined)
+            }}
+          />,
+        )
+      }
       const copyText = i.body ?? i.detail ?? i.title
       list.push(
         <Button
@@ -1374,6 +1402,17 @@ export const register: Register = (on, options: PluginOptions) => {
               placeholder={`Your comment on #${i.id} for Claude`}
               submitLabel="send"
               onSubmit={text => (text.trim() ? act($, i.id, 'discuss', text.trim()) : update($, view, x => ({ ...x, discussing: null })))}
+            />
+          ) : null}
+          {v.editing === i.id && isOpen(i) ? (
+            <Field
+              key={`text:${i.id}`}
+              autoFocus
+              rows={Math.min(12, Math.max(3, (i[editField(i)] ?? '').split('\n').length + 1))}
+              value={i[editField(i)] ?? ''}
+              placeholder={editField(i) === 'body' ? `The text of #${i.id}` : `Details of #${i.id}`}
+              submitLabel="save"
+              onSubmit={text => edit($, i.id, text)}
             />
           ) : null}
         </Box>
@@ -1578,8 +1617,8 @@ export const register: Register = (on, options: PluginOptions) => {
           <Button key="prev" plain dimColor hotkey="p" label="prev" onPress={() => step(-1)} />
           <Text dimColor wrap="wrap">
             {picking.size
-              ? `  · ${[...picking].map(([o, k]) => `${k} ${o}`).join(' · ')} · w won't do · d discuss · y copy`
-              : "  · o OK · a always · w won't do · d discuss · y copy · x done · m move here · 1-9 i fold · #T3 #I3 in a prompt"}
+              ? `  · ${[...picking].map(([o, k]) => `${k} ${o}`).join(' · ')} · w won't do · d discuss · e edit · y copy`
+              : "  · o OK · a always · w won't do · d discuss · e edit · y copy · x done · m move here · 1-9 i fold · #T3 #I3 in a prompt"}
           </Text>
         </Box>
       </Box>
@@ -1598,7 +1637,7 @@ export const register: Register = (on, options: PluginOptions) => {
       if (!order.length) return
       const at = v.selected ? order.indexOf(v.selected) : -1
       const id = order[(at + by + order.length) % order.length] ?? null
-      await update($, view, x => ({ ...x, selected: id, discussing: null }))
+      await update($, view, x => ({ ...x, selected: id, discussing: null, editing: null }))
       void $.ui.focus({ requestId: PANE, key: `row:${id}` }).catch(() => undefined)
     }
   })

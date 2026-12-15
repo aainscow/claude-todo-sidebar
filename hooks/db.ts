@@ -714,7 +714,10 @@ export function updateItems(
   return finish(src, out, now)
 }
 
-export type UserAct = 'approve' | 'always' | 'choose' | 'decline' | 'discuss' | 'done' | 'resolve' | 'reopen'
+export type UserAct = 'approve' | 'always' | 'choose' | 'decline' | 'discuss' | 'done' | 'edit' | 'resolve' | 'reopen'
+
+/** The text Edit changes: the body of what Claude asks the person, else the detail. */
+export const editField = (i: Item): 'body' | 'detail' => (i.section === 'user' || i.body !== undefined ? 'body' : 'detail')
 
 /** What the person did in the pane, recorded for Claude to hear of. */
 export function userAct(src: Db, id: string, act: UserAct, now: string, text = ''): Db {
@@ -722,6 +725,7 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
   const i = find(db.items, id)
   if (!i) return src
   let note = ''
+  let told = ''
   if (act === 'approve') {
     i.decision = 'approved'
     i.status = 'done'
@@ -748,6 +752,14 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
   } else if (act === 'discuss') {
     if (asks(i) && isOpen(i)) i.decision = 'discuss'
     note = `wants to discuss: ${text}`
+  } else if (act === 'edit') {
+    const field = editField(i)
+    const next = text.replace(/\s+$/, '')
+    if (!isOpen(i) || next === (i[field] ?? '').replace(/\s+$/, '')) return src
+    if (next) i[field] = next
+    else delete i[field]
+    note = `edited the ${field === 'body' ? 'text' : 'detail'} (Edit)`
+    told = `; their version stands, use it as written: """\n${next}\n"""`
   } else if (act === 'done') {
     i.status = 'done'
     note = i.section === 'waiting' ? 'says it has arrived' : 'marked it done'
@@ -763,7 +775,7 @@ export function userAct(src: Db, id: string, act: UserAct, now: string, text = '
   }
   stamp(i, now, 'user', note)
   i.updated = now
-  i.unseen = [i.unseen, `the person ${note}`].filter(Boolean).join('; ')
+  i.unseen = [i.unseen, `the person ${note}${told}`].filter(Boolean).join('; ')
   db.rev = src.rev + 1
   db.updated = now
   return db

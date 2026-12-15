@@ -439,7 +439,7 @@ test('option hotkeys leave next, prev, discuss and copy alone', async ($, on) =>
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'row:T1' })
   const keys = await Promise.all([0, 1, 2].map(async k => (await ui.find({ key: `opt:T1:${k}` }))?.props.hotkey))
-  expect(keys).toEqual(['e', 'o', 't'])
+  expect(keys).toEqual(['s', 'o', 't'])
   expect((await ui.find({ key: 'next' }))?.props.hotkey).toBe('n')
   expect((await ui.find({ key: 'disc:T1' }))?.props.hotkey).toBe('d')
   await ui.unmount()
@@ -601,4 +601,43 @@ test('compact view is per chat, its rows open the full view, and a compact saved
   await ui.press({ key: 'g:T1' })
   expect(await ui.find({ key: 'ok:T1' })).toBeTruthy()
   await ui.unmount()
+})
+
+test("Edit changes an item's text in place; Claude is told the person's version, with no turn started for it", async ($, on) => {
+  const w = world(on)
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  expect(await protocol($)).toContain('Their version replaces yours')
+  await $.tool.call({
+    tool: 'mcp__todo__add',
+    items: [
+      { section: 'user', kind: 'approval', title: 'OK to post the tracker update', body: 'Fixed in PR 1.' },
+      { section: 'claude', title: 'Draft the reply', criteria: ['drafted'], detail: 'Thanks, will do.' },
+      { section: 'user', kind: 'choice', title: 'Which?', body: 'Pick', options: ['Edit it', 'Keep'] },
+    ],
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row:T1' })
+  expect((await ui.find({ key: 'edit:T1' }))?.props.hotkey).toBe('e')
+  await ui.press({ key: 'edit:T1' })
+  expect((await ui.find({ key: 'text:T1' }))?.props.value).toBe('Fixed in PR 1.')
+  await ui.input({ key: 'text:T1', text: 'Fixed in PR 1, backported in PR 2.\nThanks to Bill.' })
+  expect(await ui.find({ key: 'text:T1' })).toBeUndefined()
+  await ui.press({ key: 'row:T2' })
+  await ui.press({ key: 'edit:T2' })
+  expect((await ui.find({ key: 'text:T2' }))?.props.value).toBe('Thanks, will do.')
+  await ui.input({ key: 'text:T2', text: 'Thanks, will do.' }) // unchanged: nothing recorded
+  await ui.press({ key: 'row:T3' })
+  expect((await ui.find({ key: 'opt:T3:0' }))?.props.hotkey).toBe('i') // e stays Edit
+  await ui.unmount()
+
+  expect(w.db().items[0].body).toBe('Fixed in PR 1, backported in PR 2.\nThanks to Bill.')
+  expect(w.db().items[0].status).toBe('todo')
+  expect(w.db().items[1].log).toHaveLength(1)
+  await w.clock.advance(3000)
+  expect(w.prompts).toHaveLength(0)
+  const told = text(await $.tool.call({ tool: 'mcp__todo__list' }))
+  expect(told).toContain('the person edited the text (Edit); their version stands, use it as written')
+  expect(told).toContain('backported in PR 2.\nThanks to Bill.')
+  expect(told).not.toContain('#T2')
 })

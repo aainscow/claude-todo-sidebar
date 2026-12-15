@@ -6,6 +6,7 @@ A Claude Code plugin that gives every chat the same to-do sidebar, kept by Claud
 2. **You**: what Claude needs from you. **Approvals** show the exact text or action. You press **OK**, or press **Discuss** and type a comment. **Choices** ask you to pick one of a few options: the body says what each option means, and each option is a short button (`A` / `B` / `C`, or a word or two). **Actions** are things only you can do, which you mark **Done**.
    * **Yes, always** on an approval approves it and pre-approves that kind of action from now on, in every chat (below).
    * **Won't do** on an approval, choice or action says you won't do or allow it. The item is dropped, and the tasks that wait on it stay red until Claude finds another way without it or drops them. Claude is stopped once from ending a turn while any still wait on it, and won't ask for the same thing again in other words.
+   * **Edit** on any open item lets you change its text in place: the body of what Claude asks you (an approval's tracker update or reply, say), or a task's detail. Enter saves. Claude is told your version and uses it exactly as written; an edit alone doesn't start a turn, so you can edit and then press OK or Copy.
 3. **Waiting for**: what Claude is waiting for that should arrive by itself, such as a CI or test run, a build, or a review in progress. Items are grouped by who or what they wait on, and you can mark one **Arrived**.
 4. **External blockers**: something a human has to chase up, such as a VPN or a system that is down, missing permissions or access, or a wait that has stalled. These are always red, and you can mark one **Resolved**.
 
@@ -71,8 +72,8 @@ Answer `y` to add the marketplace, then pick the user scope so every chat loads 
 | Collapse the whole pane to a summary (this chat only; click a row to open it again) | `[–]` / `[+]` | `c`, or `/todo compact` |
 | Fold a section | click its heading | `1` Claude, `2` You, `i` Inbox, `3` Waiting for, `4` External, `5`-`7` custom sections, `8` Done, `9` Guidance |
 | Move between items, open one | click a row | `n` / `p`, Enter |
-| OK, Yes always, Won't do, Discuss, Copy, Done/Arrived/Resolved, Reopen | the buttons under an open item | `o`, `a`, `w`, `d`, `y`, `x`, `r` |
-| Pick an option of a choice | its button | the first free letter or digit of the option (the footer lists them); `n`, `p`, `d`, `w` and `y` keep their meaning |
+| OK, Yes always, Won't do, Discuss, Edit, Copy, Done/Arrived/Resolved, Reopen | the buttons under an open item | `o`, `a`, `w`, `d`, `e`, `y`, `x`, `r` |
+| Pick an option of a choice | its button | the first free letter or digit of the option (the footer lists them); `n`, `p`, `d`, `w`, `e` and `y` keep their meaning |
 | Inbox item: Done, Move here, Approve run, Copy resume command, Copy | the buttons under an open Inbox item | `x`, `m`, `a`, `r`, `y` |
 
 * When the pane is closed, or the terminal is too narrow for it, a one-line band above the prompt shows what Claude is doing, how many items wait on you, and how many are blocked.

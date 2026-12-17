@@ -59,6 +59,7 @@ import {
   startedSnippet,
 } from './inbox'
 import type { InboxOutcome } from './inbox'
+import { reloadPending, selfUpdate } from './update'
 
 const PANE = 'todo'
 const TITLE = 'To-do'
@@ -430,7 +431,7 @@ export function optionKeys(i: Item | undefined): Map<string, string> {
 const objs = (v: unknown): Input[] =>
   Array.isArray(v) ? (v.filter(x => x && typeof x === 'object') as Input[]) : []
 
-let cfg = { autoSubmit: true, notify: true, staleMs: 30 * 60_000, dataDir: '~/.claude/todo', laterRuns: false, dailySummary: true }
+let cfg = { autoSubmit: true, notify: true, staleMs: 30 * 60_000, dataDir: '~/.claude/todo', laterRuns: false, dailySummary: true, selfUpdate: true }
 let chain: Promise<unknown> = Promise.resolve()
 let wakeArmed = false
 let guideMtime = -1
@@ -893,6 +894,15 @@ async function sidebarCommand($: EngineInterface, args: string) {
   return { text: 'To-do sidebar shown (ctrl+x tab to focus it, ctrl+x x to close).' }
 }
 
+let updating = false
+function updatePass($: EngineInterface) {
+  if (!cfg.selfUpdate || updating) return
+  updating = true
+  void selfUpdate($, t => void $.ui.toast(t))
+    .catch(() => undefined)
+    .finally(() => (updating = false))
+}
+
 export const register: Register = (on, options: PluginOptions) => {
   cfg = {
     autoSubmit: options.autoSubmit !== false,
@@ -901,7 +911,9 @@ export const register: Register = (on, options: PluginOptions) => {
     dataDir: String(options.dataDir || '~/.claude/todo'),
     laterRuns: options.laterRuns === true || String(options.laterRuns) === 'true',
     dailySummary: options.dailySummary !== false && String(options.dailySummary) !== 'false',
+    selfUpdate: options.selfUpdate !== false && String(options.selfUpdate) !== 'false',
   }
+
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -927,6 +939,8 @@ export const register: Register = (on, options: PluginOptions) => {
       void loadGuide($).catch(() => undefined)
       void loadInbox($).catch(() => undefined)
     })
+    $.clock.after(15_000, () => updatePass($))
+    $.clock.every(10 * 60_000, () => updatePass($))
     if (cfg.laterRuns) {
       // Approved runs whose time has come start from whichever chat checks first:
       // soon after a chat opens (catching up after sleep), then every minute.
@@ -948,6 +962,13 @@ export const register: Register = (on, options: PluginOptions) => {
   })
 
   on('command.run', { command: 'todo' }, ($, e) => sidebarCommand($, e.args))
+
+  // A newer version installed while the chat was busy reloads once it is idle.
+  on('session.state', async ($, e, next) => {
+    const r = await next(e)
+    if (e.status === 'idle' && reloadPending()) $.clock.after(1000, () => updatePass($))
+    return r
+  })
 
   // A compaction sends the main thread the instructions as they stand.
   on('session.compact', async ($, e, next) => {

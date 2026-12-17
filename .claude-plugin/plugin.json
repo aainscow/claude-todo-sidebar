@@ -1,6 +1,6 @@
 {
   "name": "todo",
-  "version": "0.6.4",
+  "version": "0.7.0",
   "description": "A to-do sidebar the agent keeps in a per-chat file: its own tasks with success criteria, the person's approvals (with Yes, always pre-approvals and Won't do), choices and actions, what it waits for, blockers to chase up (in red), custom sections and guidance shared by all chats, plus one Inbox every chat shares for reminders and later work, with optional scheduled Claude runs",
   "author": {
     "name": "Alex Ainscow",
@@ -44,6 +44,12 @@
       "type": "boolean",
       "title": "Morning summary",
       "description": "Once a day, the first chat you open shows how many Inbox items are open and which are due today or overdue, and tells Claude the same once. Turn off to skip it.",
+      "default": true
+    },
+    "selfUpdate": {
+      "type": "boolean",
+      "title": "Update itself",
+      "description": "When installed from GitHub, open chats check every half hour for a newer version, install it (claude plugin update) and reload their plugins when idle, so you need neither a restart nor /reload-plugins. A plugin read from a local folder is left alone.",
       "default": true
     }
   }

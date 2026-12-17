@@ -63,6 +63,8 @@ At the prompt of a Claude Code terminal session:
 
 Answer `y` to add the marketplace, then pick the user scope so every chat loads it. From a shell, use `claude plugin install todo --marketplace aainscow/claude-todo-sidebar`. In the desktop app, click + next to the prompt box, then Plugins, Add marketplace with `aainscow/claude-todo-sidebar`, then Add plugin.
 
+**Updates install themselves.** Claude Code pulls plugin updates only when it starts, and `/reload-plugins` re-reads the copy already installed, so a chat that stays open for days would never see a release. Instead, open chats ask GitHub every half hour (once per machine) for the plugin's version. When there is a newer one, one chat installs it (`claude plugin update todo@claude-todo-sidebar`) and each chat reloads its plugins at its next idle moment, with a short notice; a chat busy with a turn waits until the turn ends. A reload that leaves a chat on the old copy is not retried: the chat says to restart instead. A failed install is said once and retried after six hours. A plugin read from a local folder (a folder marketplace, for development) is left alone. Turn it off with the `selfUpdate` option. A copy from before this feature (0.6.4 or earlier) needs one last manual update: `claude plugin update todo@claude-todo-sidebar`, then `/reload-plugins`.
+
 ## Using it
 
 | | Mouse | Keyboard |
@@ -112,3 +114,4 @@ These are set in the plugin's config:
 * `staleMinutes` (default 30).
 * `laterRuns` (default off): scheduled Claude runs for Inbox items parked for Claude.
 * `dailySummary` (default on): the once-a-day Inbox summary in the first chat you open.
+* `selfUpdate` (default on): install new versions from GitHub and reload open chats when idle (above).

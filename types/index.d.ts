@@ -182,10 +182,16 @@ export interface Told {
   guidance: string
 }
 
+/** The version this chat last reloaded its plugins for (self-update), so it reloads once per version. */
+export interface Upgrade {
+  reloadedFor: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     todo: {
       told: Shaped<Told>
+      upgrade: Shaped<Upgrade>
       board: Shaped<Board>
       view: Shaped<View>
       guidance: Shaped<Guidance>

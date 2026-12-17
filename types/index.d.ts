@@ -182,8 +182,10 @@ export interface Told {
   guidance: string
 }
 
-/** The version this chat last reloaded its plugins for (self-update), so it reloads once per version. */
+/** Self-update, for this chat: the version it runs, what is under way (shown in the pane), and the version it last reloaded its plugins for, so it reloads once per version. */
 export interface Upgrade {
+  running: string
+  note: string
   reloadedFor: string
 }
 

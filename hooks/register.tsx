@@ -59,7 +59,7 @@ import {
   startedSnippet,
 } from './inbox'
 import type { InboxOutcome } from './inbox'
-import { reloadPending, selfUpdate } from './update'
+import { reloadPending, selfUpdate, showVersion, versionLine } from './update'
 
 const PANE = 'todo'
 const TITLE = 'To-do'
@@ -939,6 +939,7 @@ export const register: Register = (on, options: PluginOptions) => {
       void loadGuide($).catch(() => undefined)
       void loadInbox($).catch(() => undefined)
     })
+    await showVersion($).catch(() => undefined)
     $.clock.after(15_000, () => updatePass($))
     $.clock.every(10 * 60_000, () => updatePass($))
     if (cfg.laterRuns) {
@@ -1245,6 +1246,7 @@ export const register: Register = (on, options: PluginOptions) => {
     const items = db?.items ?? []
     const n = db ? counts(db) : undefined
     const glance = v.compact || e.props.placement === 'widget'
+    const version = await versionLine($)
     const picking = optionKeys(v.selected ? find(items, v.selected) : undefined)
     const taken = new Set(picking.values())
     const hk = (k: string) => (k && !taken.has(k) ? k : undefined)
@@ -1338,7 +1340,7 @@ export const register: Register = (on, options: PluginOptions) => {
           {forYou.map(i => line(`g:${i.id}`, i.id, 'warning', `${STYLE(i).mark} ${i.id} ${i.title}`))}
           {open.filter(i => i.section !== 'user' && isBlocked(i, items)).map(i => line(`g:${i.id}`, i.id, 'error', `✖ ${i.id} ${i.title}`))}
           {inboxNow.filter(i => i.for === 'user').map(i => line(`g:${i.id}`, i.id, 'suggestion', `✉ ${i.id} ${i.title}${i.due ? ` (${i.due})` : ''}`))}
-          {v.compact ? <Text dimColor wrap="wrap">Compact view: click a row, or [+] (c), for details and buttons.</Text> : null}
+          {v.compact ? <Text dimColor wrap="wrap">Compact view: click a row, or [+] (c), for details and buttons. {version}</Text> : null}
         </Box>
       )
     }
@@ -1729,6 +1731,7 @@ export const register: Register = (on, options: PluginOptions) => {
               : "  · o OK · a always · w won't do · d discuss · e edit · y copy · x done · m move here · 1-9 i fold · #T3 #I3 in a prompt"}
           </Text>
         </Box>
+        {version ? <Text key="version" dimColor wrap="wrap">{version}</Text> : null}
       </Box>
     )
 

@@ -9,7 +9,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 import type { Upgrade } from '../types'
 
-export const upgrade = atom({ plugin: 'todo', key: 'upgrade' } as const, { reloadedFor: '' } as Upgrade, { shape: 'upgrade-1' })
+export const upgrade = atom({ plugin: 'todo', key: 'upgrade' } as const, { running: '', note: '', reloadedFor: '' } as Upgrade, { shape: 'upgrade-2' })
 
 export const CHECK_MS = 30 * 60_000
 const INSTALL_MS = 10 * 60_000
@@ -102,6 +102,22 @@ export function step(o: { running: string; latest?: string; installed: string; s
 
 export const checkDue = (seen: Seen, now: number) => !seen.checkedAt || now - seen.checkedAt >= CHECK_MS
 
+/** The version this chat runs, for the pane; any install reads it, a folder one too. */
+export async function showVersion($: EngineInterface) {
+  const running = String((await json($, `${$.plugin.root}/.claude-plugin/plugin.json`))?.version ?? '')
+  await update($, upgrade, u => ({ ...u, running }))
+}
+
+async function shown($: EngineInterface, note: string) {
+  if ((await read($, upgrade)).note !== note) await update($, upgrade, u => ({ ...u, note }))
+}
+
+/** The pane's version line: `todo 0.7.1`, and what self-update is doing. */
+export async function versionLine($: EngineInterface): Promise<string> {
+  const u = await read($, upgrade)
+  return u.running ? `todo ${u.running}${u.note ? ` · ${u.note}` : ''}` : ''
+}
+
 let reloadWhenIdle = false
 let stuckSaid = false
 export const reloadPending = () => reloadWhenIdle
@@ -136,6 +152,7 @@ export async function selfUpdate($: EngineInterface, say: (text: string) => void
   let o = await state()
   let what = step(o)
   if (what === 'install') {
+    await shown($, `installing ${o.latest}`)
     await note($, { installing: now })
     // The running binary, unless an update of Claude Code has removed it since.
     const exec = await $.env.get('CLAUDE_CODE_EXECPATH')
@@ -152,12 +169,25 @@ export async function selfUpdate($: EngineInterface, say: (text: string) => void
     o = await state()
     if (o.latest && newer(o.latest, o.installed)) {
       await note($, { failed: o.latest, failedAt: now })
+      await shown($, `${o.latest} failed to install`)
       say(`todo ${o.latest} is out, but installing it failed${err ? ` (${err})` : ''}: run claude plugin update ${i.plugin}@${i.marketplace}`)
       return
     }
     what = step(o)
   }
   reloadWhenIdle = what === 'wait' && !o.idle && !!o.latest && !newer(o.latest, o.installed)
+  await shown(
+    $,
+    what === 'none'
+      ? ''
+      : what === 'stuck'
+        ? `${o.latest} installed: restart Claude Code to use it`
+        : reloadWhenIdle || what === 'reload'
+          ? `${o.latest} installed: reloads when idle`
+          : o.seen.failed === o.latest
+            ? `${o.latest} failed to install`
+            : `${o.latest} being installed`,
+  )
   if (what === 'stuck' && !stuckSaid) {
     stuckSaid = true
     say(`todo ${o.latest} is installed, but this chat still runs ${running}: restart Claude Code to use it`)

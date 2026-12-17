@@ -38,6 +38,7 @@ function world(on: On, store: Record<string, unknown> = {}, turns = 0) {
     return { value: { kind: 'file', size: f.text.length, mtimeMs: f.mtimeMs, isLink: false } }
   })
   on('fs.read', (_, e) => {
+    if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ name: 'todo', version: '9.8.7' }) }
     const f = files.get(e.path)
     if (!f) throw new Error('ENOENT')
     return { value: f.text }
@@ -729,6 +730,17 @@ test('the text box is shaded in a terminal, and a plain text box in the apps', a
     if (surface === 'terminal') await ui.press({ key: 'row:T1' }) // stays selected for the next mount
     expect((await ui.find({ key: 'bb:T1' }))?.props.backgroundColor).toBe(surface === 'terminal' ? 'subtle' : undefined)
     expect((await ui.find({ key: 'body:T1' }))?.props.value).toBe('Looks good to me.')
+    await ui.unmount()
+  }
+})
+
+test("the pane shows the plugin's version", async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'claude', title: 'Fix it', criteria: ['fixed'] }] })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^todo \d/ }))?.text).toBe('todo 9.8.7')
     await ui.unmount()
   }
 })

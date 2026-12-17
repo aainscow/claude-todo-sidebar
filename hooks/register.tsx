@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register, RenderChildren } from 'claude-code'
 
-import type { Board, Db, Guidance, Inbox, InboxItem, Item, Origin, Section, Standing, View } from '../types'
+import type { Board, Db, Guidance, Inbox, InboxItem, Item, Origin, Section, Standing, Told, View } from '../types'
 import {
   BUILTIN,
   addItems,
@@ -77,6 +77,7 @@ const view = atom(
 )
 const guidance = atom({ plugin: 'todo', key: 'guidance' } as const, emptyGuidance() as Guidance, { shape: 'guidance-2' })
 const inbox = atom({ plugin: 'todo', key: 'inbox' } as const, emptyInbox() as Inbox, { shape: 'inbox-1' })
+const told = atom({ plugin: 'todo', key: 'told' } as const, { protocol: '', guidance: '' } as Told, { shape: 'told-1' })
 
 export const PROTOCOL = `# To-do pane (plugin "todo")
 The person sees a to-do sidebar beside this chat. It is kept in a per-chat file, not in this transcript, and you maintain it with mcp__todo__list, mcp__todo__get, mcp__todo__add and mcp__todo__update (use these, not any built-in todo tool). It is your plan, your status report to the person and your honesty check, so update it in the same turn as the work:
@@ -823,11 +824,51 @@ async function savePrefs($: EngineInterface) {
 
 async function lead($: EngineInterface): Promise<string> {
   const notes = await heard($)
+  const rules = await rulesNews($).catch(() => '')
   const news = await approvalNews($)
   return (
     (notes.length ? `The person changed these in the pane since you last looked:\n${notes.map(n => `- ${n}`).join('\n')}\n\n` : '') +
+    (rules ? `${rules}\n\n` : '') +
     (news ? `${news}\n\n` : '')
   )
+}
+
+// A thread keeps the system prompt it started with, so instructions that
+// changed since (a plugin update, a guidance edit) go out once with the next
+// prompt or to-do tool result. What the thread was given lasts with the
+// transcript, so a resume knows it too. Pre-approvals have their own news.
+const keyOf = (s: string) => {
+  let h = 5381
+  for (let k = 0; k < s.length; k++) h = ((h * 33) ^ s.charCodeAt(k)) >>> 0
+  return `${s.length}:${h.toString(36)}`
+}
+
+async function rulesNow($: EngineInterface) {
+  const g = await read($, guidance)
+  const text = guidanceText({ ...g, approvals: [] })
+  return { protocol: keyOf(PROTOCOL), guidance: keyOf(text), text, all: guidanceText(g) }
+}
+
+async function markTold($: EngineInterface) {
+  const now = await rulesNow($)
+  await update($, told, () => ({ protocol: now.protocol, guidance: now.guidance }), { lasts: 'transcript' })
+}
+
+async function rulesNews($: EngineInterface): Promise<string> {
+  const now = await rulesNow($)
+  const was = await read($, told)
+  if (was.protocol === now.protocol && was.guidance === now.guidance) return ''
+  await markTold($)
+  if (was.protocol !== now.protocol) {
+    return (
+      'The to-do pane\'s instructions changed since this chat started (the todo plugin was updated). These replace the ' +
+      `"To-do pane" section of your system prompt and the guidance after it. Bring your open items in line with them ` +
+      `(an approval's plan or command in body, say, moves to detail):\n\n${PROTOCOL}${now.all ? `\n\n${now.all}` : ''}`
+    )
+  }
+  return now.text
+    ? `The person's to-do guidance changed since this chat started; this replaces it:\n${now.text}`
+    : "The person cleared their to-do guidance: follow the pane's instructions alone."
 }
 
 async function sidebarCommand($: EngineInterface, args: string) {
@@ -878,6 +919,8 @@ export const register: Register = (on, options: PluginOptions) => {
     }
     const db = await load($)
     await loadGuide($).catch(() => undefined)
+    // A chat with no prompt yet is sent the instructions as they stand.
+    if (!(await read($, told)).protocol && (await $.session.turns().catch(() => -1)) === 0) await markTold($)
     const ib = await loadInbox($).catch(() => emptyInbox())
     $.clock.every(3000, () => {
       void load($).catch(() => undefined)
@@ -905,6 +948,13 @@ export const register: Register = (on, options: PluginOptions) => {
   })
 
   on('command.run', { command: 'todo' }, ($, e) => sidebarCommand($, e.args))
+
+  // A compaction sends the main thread the instructions as they stand.
+  on('session.compact', async ($, e, next) => {
+    const r = await next(e)
+    if (!e.agentId && e.trigger !== 'precompute' && !('skip' in r && r.skip)) await markTold($).catch(() => undefined)
+    return r
+  })
 
   on('ui.close', async ($, e, next) => {
     if (e.id === PANE && e.origin.kind === 'person') {
@@ -1113,6 +1163,8 @@ export const register: Register = (on, options: PluginOptions) => {
     if (notes.length) {
       context.push(`To-do pane: the person changed these since you last looked (act on them):\n${notes.map(n => `- ${n}`).join('\n')}`)
     }
+    const rules = await rulesNews($).catch(() => '')
+    if (rules) context.push(rules)
     const news = await approvalNews($).catch(() => '')
     if (news) context.push(news)
     const db = (await read($, board)).db
@@ -1340,10 +1392,13 @@ export const register: Register = (on, options: PluginOptions) => {
     }
 
     // An open item's text box is the edit field itself, as tall as its text (the
-    // window caps it; past that it scrolls within). The box is a shaded block,
-    // flush left with no border: a mouse selection copies what is drawn on its
-    // rows, so a border or an indent would land in the pasted text.
+    // window caps it; past that it scrolls within). In a terminal the box is a
+    // shaded block, flush left with no border: a mouse selection copies what is
+    // drawn on its rows, so a border or an indent would land in the pasted text.
+    // The apps draw a field as a text box of their own and copy only text, so
+    // there it is left plain (the shading kept the text dark on grey).
     const inPlace = (i: Item) => isOpen(i) && !!i.body
+    const tty = e.surface === 'terminal'
     const cols = Math.max(20, e.props.bodyColumns || 70)
     const rowsFor = (t: string) => t.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / cols)), 0)
 
@@ -1361,12 +1416,12 @@ export const register: Register = (on, options: PluginOptions) => {
             {i.body ? (
               <Text>
                 <Text bold>Text:</Text>
-                {inPlace(i) ? <Text dimColor>  edit it below (click in to scroll); Enter saves and Claude reviews it</Text> : ''}
+                {inPlace(i) ? <Text dimColor>  edit it below{tty ? ' (click in to scroll)' : ''}; Enter saves and Claude reviews it</Text> : ''}
               </Text>
             ) : null}
           </Box>
           {i.body ? (
-            <Box key={`bb:${i.id}`} flexDirection="column" backgroundColor="subtle">
+            <Box key={`bb:${i.id}`} flexDirection="column" {...(tty ? { backgroundColor: 'subtle' } : inPlace(i) ? {} : { borderStyle: 'round', paddingX: 1 })}>
               {inPlace(i) ? (
                 <Field
                   key={`body:${i.id}`}

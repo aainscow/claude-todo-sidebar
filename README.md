@@ -6,7 +6,7 @@ A Claude Code plugin that gives every chat the same to-do sidebar, kept by Claud
 2. **You**: what Claude needs from you. **Approvals** say exactly what Claude will do. You press **OK**, or press **Discuss** and type a comment. **Choices** ask you to pick one of a few options: the detail says what each option means, and each option is a short button (`A` / `B` / `C`, or a word or two). **Actions** are things only you can do, which you mark **Done**.
    * **Yes, always** on an approval approves it and pre-approves that kind of action from now on, in every chat (below).
    * **Won't do** on an approval, choice or action says you won't do or allow it. The item is dropped, and the tasks that wait on it stay red until Claude finds another way without it or drops them. Claude is stopped once from ending a turn while any still wait on it, and won't ask for the same thing again in other words.
-   * **The text box is editable**: text that goes out word for word, such as a tracker update or reply Claude will post or a message you'll paste into Slack, is drawn in a shaded box you can type in directly, as tall as the text (a text longer than the window scrolls inside the box: click in it, then scroll). Enter saves; Claude is told and reviews your version in a turn of its own, and the item stays open for your OK. The box has no border or indent, so a mouse selection copies just the text; **Copy** (`y`) copies it exactly as well. **Edit** (`e`) puts the cursor in the box; on a task, it opens the task's detail for editing.
+   * **The text box is editable**: text that goes out word for word, such as a tracker update or reply Claude will post or a message you'll paste into Slack, is drawn in a box you can type in directly, as tall as the text (a text longer than the window scrolls inside the box: click in it, then scroll). In a terminal the box is a shaded block with no border, so a mouse selection copies just the text; in the desktop app it is a plain text box. Enter saves; Claude is told and reviews your version in a turn of its own, and the item stays open for your OK. The box has no border or indent, so a mouse selection copies just the text; **Copy** (`y`) copies it exactly as well. **Edit** (`e`) puts the cursor in the box; on a task, it opens the task's detail for editing.
 3. **Waiting for**: what Claude is waiting for that should arrive by itself, such as a CI or test run, a build, or a review in progress. Items are grouped by who or what they wait on, and you can mark one **Arrived**.
 4. **External blockers**: something a human has to chase up, such as a VPN or a system that is down, missing permissions or access, or a wait that has stalled. These are always red, and you can mark one **Resolved**.
 
@@ -83,7 +83,7 @@ Answer `y` to add the marketplace, then pick the user scope so every chat loads 
 
 ## For Claude
 
-The plugin adds a short system-prompt section (the protocol, followed by your shared guidance) and eight tools. The tools read and write single items, so Claude never reads the whole file:
+The plugin adds a short system-prompt section (the protocol, followed by your shared guidance) and eight tools. A chat keeps the system prompt it started with, so when the protocol (a plugin update) or the guidance changes, a chat already running is sent the new text once, with its next prompt or to-do tool result. The tools read and write single items, so Claude never reads the whole file:
 
 * `mcp__todo__list`: an overview, one line per item.
 * `mcp__todo__get`: the full detail of the items it names.

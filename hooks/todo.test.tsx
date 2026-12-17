@@ -18,7 +18,7 @@ const PANE = {
 const FILE = '/data/S1.json'
 
 // The engine beneath the plugin: a file system in memory and quiet ui calls.
-function world(on: On, store: Record<string, unknown> = {}) {
+function world(on: On, store: Record<string, unknown> = {}, turns = 0) {
   const files = new Map<string, { text: string; mtimeMs: number }>()
   const prompts: { text: string; context: readonly string[] }[] = []
   let tick = 1
@@ -31,6 +31,7 @@ function world(on: On, store: Record<string, unknown> = {}) {
   mock.env(on, { CLAUDE_TODO_DIR: '/data', HOME: '/home/me' })
   on('session.id', () => ({ value: 'S1' }))
   on('session.cwd', () => ({ value: '/work/proj' }))
+  on('session.turns', () => ({ value: turns }))
   on('fs.stat', (_, e) => {
     const f = files.get(e.path)
     if (!f) throw new Error(`stat ${e.path} failed: ENOENT`)
@@ -688,4 +689,46 @@ test('body is only word-for-word text; what Claude will do is detail, and revisi
   expect(r).not.toContain('no detail')
   expect(w.db().items[0].decision).toBeUndefined()
   expect(JSON.stringify(w.db().items[0].log)).toContain('revised; asks again')
+})
+
+test('instructions that changed since a chat started reach it once; a new chat is not told again', async ($, on) => {
+  const w = world(on, {}, 3) // a chat already under way when this version loaded
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  const say = async (t: string) => {
+    await $.prompt.submit({ text: t, wait: false, origin: { kind: 'composer' } })
+    return w.prompts.at(-1)?.context.join('\n') ?? ''
+  }
+  const first = await say('hi')
+  expect(first).toContain("The to-do pane's instructions changed since this chat started")
+  expect(first).toContain('body is only for text that goes out word for word')
+  expect(await say('again')).not.toContain('instructions changed')
+
+  const r = text(await $.tool.call({ tool: 'mcp__todo__guidance', add: ['Keep titles short.'] }))
+  const next = await say('and now')
+  const both = r + next
+  expect(both).toContain("The person's to-do guidance changed since this chat started")
+  expect(both.split('Keep titles short.').length - 1).toBeGreaterThan(0)
+  expect(await say('once more')).not.toContain('guidance changed')
+})
+
+test('a new chat is sent no notice of instructions its system prompt already has', async ($, on) => {
+  const w = world(on, {}, 0)
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.session.start({ cwd: '/work/proj', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: 'hi', wait: false, origin: { kind: 'composer' } })
+  expect(w.prompts.at(-1)?.context.join('\n') ?? '').not.toContain('changed since this chat started')
+})
+
+test('the text box is shaded in a terminal, and a plain text box in the apps', async ($, on) => {
+  world(on)
+  await $.session.start({ cwd: '/work/proj', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__todo__add', items: [{ section: 'user', kind: 'approval', title: 'OK to post', detail: 'Post this on PR 9', body: 'Looks good to me.' }] })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    if (surface === 'terminal') await ui.press({ key: 'row:T1' }) // stays selected for the next mount
+    expect((await ui.find({ key: 'bb:T1' }))?.props.backgroundColor).toBe(surface === 'terminal' ? 'subtle' : undefined)
+    expect((await ui.find({ key: 'body:T1' }))?.props.value).toBe('Looks good to me.')
+    await ui.unmount()
+  }
 })

@@ -176,9 +176,16 @@ export type View = {
   unplaced: boolean
 }
 
+/** Keys of the to-do instructions this chat's Claude was given: the protocol and the guidance rules. */
+export interface Told {
+  protocol: string
+  guidance: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
     todo: {
+      told: Shaped<Told>
       board: Shaped<Board>
       view: Shaped<View>
       guidance: Shaped<Guidance>
